@@ -1,0 +1,6 @@
+# Текстовые файлы — с нормализацией переводов строк; .cmd/.bat — всегда CRLF (cmd.exe с LF ведёт себя странно)
+* text=auto
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.zip binary

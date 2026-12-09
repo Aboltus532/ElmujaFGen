@@ -1,0 +1,13 @@
+{
+  "name": "framegen",
+  "version-string": "0.2.2",
+  "description": "Frame generation overlay for games (no injection)",
+  "dependencies": [
+    {
+      "name": "imgui",
+      "features": [ "dx11-binding", "win32-binding" ]
+    },
+    "nlohmann-json"
+  ],
+  "builtin-baseline": "cdf9806d2285c3a1894247ee2f53172f75f315e8"
+}

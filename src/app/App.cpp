@@ -1,0 +1,567 @@
+#include "app/App.h"
+
+#include "common/Common.h"
+#include "common/Log.h"
+
+#include <algorithm>
+#include <cwchar>
+#include <format>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr wchar_t kMainClass[] = L"FrameGenMain";
+constexpr UINT kTrayMessage = WM_APP + 1;
+
+// Идентификаторы хоткеев, таймеров и пунктов меню
+enum : int { kHotkeyToggle = 1, kHotkeyStats = 2, kHotkeyGen = 3 };
+enum : UINT_PTR { kTimerTrack = 1, kTimerSelfTestStart = 2, kTimerSelfTestEnd = 3 };
+enum : UINT {
+    kMenuStop = 100,
+    kMenuDda,
+    kMenuWgc,
+    kMenuClickThrough,
+    kMenuStats,
+    kMenuCsv,
+    kMenuGen,
+    kMenuTestScene,
+    kMenuOpenLogs,
+    kMenuExit,
+};
+
+std::filesystem::path ExeDirectory() {
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+        if (n < path.size()) {
+            path.resize(n);
+            break;
+        }
+        path.resize(path.size() * 2);
+    }
+    return std::filesystem::path(path).parent_path();
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Командная строка
+// ---------------------------------------------------------------------------
+CommandLine CommandLine::Parse() {
+    CommandLine cl;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return cl;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring a = argv[i];
+        const bool hasValue = i + 1 < argc;
+        if (a == L"--selftest" && hasValue)
+            cl.selfTestSeconds = std::max(3, _wtoi(argv[++i]));
+        else if (a == L"--capture" && hasValue)
+            cl.capture = std::wstring(argv[++i]) == L"wgc" ? CaptureMethod::WGC : CaptureMethod::DDA;
+        else if (a == L"--click-through" && hasValue)
+            cl.clickThrough = std::wstring(argv[++i]) != L"off";
+        else if (a == L"--diag-no-exclude")
+            cl.diagNoExclude = true;
+        else if (a == L"--test-scene")
+            cl.testScene = true;
+        else if (a == L"--test-fps" && hasValue)
+            cl.testFps = std::max(5.0, _wtof(argv[++i]));
+        else if (a == L"--mode" && hasValue)
+            cl.genMode = std::wstring(argv[++i]) == L"x1" ? 1 : 2;
+        else if (a == L"--diag-dump")
+            cl.diagDump = true;
+        else if (a == L"--diag-gpu")
+            cl.diagGpu = true;
+        else if (a == L"--gpu-priority" && hasValue)
+            cl.gpuPriority = std::wstring(argv[++i]) != L"off";
+        else if (a == L"--scene-only")
+            cl.sceneOnly = true;
+        else if (a == L"--test-gpu-load" && hasValue)
+            cl.testGpuLoad = std::clamp(_wtoi(argv[++i]), 0, 2000);
+    }
+    LocalFree(argv);
+    return cl;
+}
+
+int RunTestSceneProcess(const CommandLine& cmd) {
+    const std::filesystem::path logDir = ExeDirectory() / L"logs";
+    std::error_code ec;
+    std::filesystem::create_directories(logDir, ec);
+    Log::Init(logDir / L"testscene.log");  // свой файл: framegen.log занят основным процессом
+    TestScene scene;
+    int code = 2;
+    if (scene.Start(cmd.testFps, 960, 540, cmd.testGpuLoad)) {
+        while (scene.IsRunning()) Sleep(50);  // сцена живёт, пока её окно не закроют (WM_CLOSE)
+        code = 0;
+    }
+    scene.Stop();
+    Log::Shutdown();
+    return code;
+}
+
+// ---------------------------------------------------------------------------
+// Запуск и цикл сообщений
+// ---------------------------------------------------------------------------
+int App::Run(const CommandLine& cmd) {
+    cmd_ = cmd;
+    selfTest_ = cmd.selfTestSeconds > 0;
+
+    exeDir_ = ExeDirectory();
+    logDir_ = exeDir_ / L"logs";
+    settingsFile_ = exeDir_ / L"settings.json";
+    std::error_code ec;
+    std::filesystem::create_directories(logDir_, ec);
+    Log::Init(logDir_ / L"framegen.log");
+    Log::Info("==== FrameGen {} (stage 2) started ====", FG_VERSION);
+
+    settings_.Load(settingsFile_);
+    if (cmd.capture) settings_.capture = *cmd.capture;
+    if (cmd.clickThrough) settings_.clickThrough = *cmd.clickThrough;
+    if (cmd.genMode) settings_.genMode = *cmd.genMode;
+
+    // Невидимое главное окно: нужно для трея, хоткеев и таймеров
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &App::WndProcThunk;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = kMainClass;
+    RegisterClassExW(&wc);
+    hwnd_ = CreateWindowExW(0, kMainClass, L"FrameGen", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr,
+                            GetModuleHandleW(nullptr), this);
+    if (!hwnd_) {
+        Log::Error("Failed to create the main window: {}", GetLastError());
+        return 1;
+    }
+    taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
+
+    AddTrayIcon();
+
+    const bool hkToggle = RegisterHotKey(hwnd_, kHotkeyToggle, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F') != FALSE;
+    const bool hkStats = RegisterHotKey(hwnd_, kHotkeyStats, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'O') != FALSE;
+    const bool hkGen = RegisterHotKey(hwnd_, kHotkeyGen, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G') != FALSE;
+    if (!hkToggle || !hkStats || !hkGen) {
+        Log::Warn("Hotkeys taken by another program: Ctrl+Alt+F {}, Ctrl+Alt+O {}, Ctrl+Alt+G {}",
+                  hkToggle ? "ok" : "taken", hkStats ? "ok" : "taken", hkGen ? "ok" : "taken");
+        if (!selfTest_)
+            Notify(L"FrameGen", L"Could not register Ctrl+Alt+F, Ctrl+Alt+O or Ctrl+Alt+G (already used by another program).");
+    }
+
+    SetTimer(hwnd_, kTimerTrack, 250, nullptr);
+
+    if (selfTest_) {
+        BeginSelfTest();
+    } else {
+        if (cmd.testScene) testScene_.Start(cmd.testFps, 1280, 720, cmd.testGpuLoad);
+        Notify(L"FrameGen is running", L"Switch to the game window and press Ctrl+Alt+F. Right-click the tray icon for the menu.");
+    }
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    StopSession(nullptr);
+    testScene_.Stop();
+    StopSceneProcess();
+    UnregisterHotKey(hwnd_, kHotkeyToggle);
+    UnregisterHotKey(hwnd_, kHotkeyStats);
+    UnregisterHotKey(hwnd_, kHotkeyGen);
+    RemoveTrayIcon();
+    Log::Info("==== FrameGen exited (code {}) ====", exitCode_);
+    Log::Shutdown();
+    return exitCode_;
+}
+
+LRESULT CALLBACK App::WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+    }
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (app && app->hwnd_ == hwnd) return app->HandleMessage(msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_HOTKEY:
+            if (wp == kHotkeyToggle) {
+                ToggleOnForegroundWindow();
+            } else if (wp == kHotkeyStats) {
+                settings_.showStats = !settings_.showStats;
+                SaveSettings();
+                if (session_) session_->SetShowStats(settings_.showStats);
+            } else if (wp == kHotkeyGen) {
+                ToggleGeneration();
+            }
+            return 0;
+
+        case WM_TIMER:
+            if (wp == kTimerTrack) {
+                TrackTarget();
+            } else if (wp == kTimerSelfTestStart) {
+                KillTimer(hwnd_, kTimerSelfTestStart);
+                if (!StartSession(sceneHwnd_)) {
+                    exitCode_ = 2;
+                    DestroyWindow(hwnd_);
+                    return 0;
+                }
+                SetTimer(hwnd_, kTimerSelfTestEnd, UINT(cmd_.selfTestSeconds) * 1000, nullptr);
+            } else if (wp == kTimerSelfTestEnd) {
+                KillTimer(hwnd_, kTimerSelfTestEnd);
+                FinishSelfTest();
+            }
+            return 0;
+
+        case kTrayMessage:
+            if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONUP) ShowTrayMenu();
+            return 0;
+
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    if (msg == taskbarCreatedMsg_ && taskbarCreatedMsg_ != 0) {
+        AddTrayIcon();  // проводник перезапустился — значок надо добавить заново
+        return 0;
+    }
+    return DefWindowProcW(hwnd_, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
+// Сессия захвата
+// ---------------------------------------------------------------------------
+void App::ToggleOnForegroundWindow() {
+    if (session_) {
+        StopSession(nullptr);
+        return;
+    }
+    StartSession(GetForegroundWindow());
+}
+
+bool App::StartSession(HWND hwnd) {
+    TargetInfo t;
+    std::wstring whyNot;
+    if (!QueryTarget(hwnd, t, &whyNot)) {
+        Log::Warn("Window cannot be captured: {}", ToUtf8(whyNot));
+        Notify(L"Can't capture this window", whyNot);
+        return false;
+    }
+
+    SessionConfig cfg;
+    cfg.target = t;
+    cfg.capture = settings_.capture;
+    cfg.clickThrough = settings_.clickThrough;
+    cfg.showStats = settings_.showStats;
+    cfg.csvLog = settings_.csvLog;
+    cfg.logDir = logDir_;
+    cfg.selfTest = selfTest_;
+    cfg.diagNoExclude = cmd_.diagNoExclude;
+    cfg.gpuPriority = cmd_.gpuPriority;
+    cfg.diagGpu = cmd_.diagGpu;
+    cfg.genMode = settings_.genMode;
+    cfg.diagDump = cmd_.diagDump;
+
+    Log::Info("Start: {} \"{}\", {}x{} at ({}, {}), capture {}", ToUtf8(t.exeName), ToUtf8(t.title), t.Width(),
+              t.Height(), t.captureRect.left, t.captureRect.top, CaptureMethodName(cfg.capture));
+
+    auto session = std::make_unique<Session>();
+    std::string error;
+    if (!session->Start(cfg, &error)) {
+        Notify(L"FrameGen: failed to start", FromUtf8(error));
+        return false;
+    }
+    session_ = std::move(session);
+    target_ = t;
+    UpdateTrayTip();
+    return true;
+}
+
+void App::StopSession(const wchar_t* reason) {
+    if (!session_) return;
+    session_.reset();  // деструктор останавливает и дожидается рендер-потока
+    if (reason) {
+        Log::Info("Session stopped: {}", ToUtf8(reason));
+        Notify(L"FrameGen stopped", reason);
+    }
+    UpdateTrayTip();
+}
+
+void App::RestartSession() {
+    if (!session_) return;
+    const HWND hwnd = target_.hwnd;
+    StopSession(nullptr);
+    StartSession(hwnd);
+}
+
+// Вызывается 4 раза в секунду: жива ли игра, не сменился ли размер, в фокусе ли она
+void App::TrackTarget() {
+    if (!session_) return;
+    if (!session_->IsRunning()) {
+        StopSession(L"The session stopped because of an error (see logs/framegen.log).");
+        return;
+    }
+    if (!IsWindow(target_.hwnd)) {
+        StopSession(L"The game window was closed.");
+        return;
+    }
+
+    const bool minimized = IsIconic(target_.hwnd) != FALSE;
+    if (!minimized) {
+        TargetInfo now;
+        if (QueryTarget(target_.hwnd, now) && !now.SameGeometry(target_)) {
+            Log::Info("Game window moved or resized — restarting capture");
+            RestartSession();
+            return;
+        }
+    }
+
+    // Оверлей показываем, только когда игра на переднем плане (иначе он закрыл бы другие окна)
+    const HWND fg = GetForegroundWindow();
+    const bool focused = fg && GetAncestor(fg, GA_ROOTOWNER) == GetAncestor(target_.hwnd, GA_ROOTOWNER);
+    session_->SetVisible(!minimized && (focused || selfTest_));
+}
+
+// ---------------------------------------------------------------------------
+// Трей
+// ---------------------------------------------------------------------------
+void App::AddTrayIcon() {
+    nid_ = {};
+    nid_.cbSize = sizeof(nid_);
+    nid_.hWnd = hwnd_;
+    nid_.uID = 1;
+    nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid_.uCallbackMessage = kTrayMessage;
+    nid_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid_.szTip, L"FrameGen — press Ctrl+Alt+F in the game window");
+    Shell_NotifyIconW(NIM_ADD, &nid_);
+    UpdateTrayTip();
+}
+
+void App::RemoveTrayIcon() {
+    Shell_NotifyIconW(NIM_DELETE, &nid_);
+}
+
+void App::UpdateTrayTip() {
+    std::wstring tip = session_ ? L"FrameGen: " + target_.exeName + L" (" + FromUtf8(CaptureMethodName(settings_.capture)) + L")"
+                                : L"FrameGen — press Ctrl+Alt+F in the game window";
+    nid_.uFlags = NIF_TIP;
+    wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+}
+
+void App::Notify(const std::wstring& title, const std::wstring& text) {
+    if (selfTest_) return;  // в самопроверке всплывающие уведомления не нужны
+    nid_.uFlags = NIF_INFO;
+    wcsncpy_s(nid_.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(nid_.szInfo, text.c_str(), _TRUNCATE);
+    nid_.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+}
+
+void App::ShowTrayMenu() {
+    HMENU menu = CreatePopupMenu();
+    auto check = [](bool on) { return UINT(on ? MF_CHECKED : MF_UNCHECKED); };
+
+    const std::wstring status = session_ ? L"Running: " + target_.exeName : L"Inactive — press Ctrl+Alt+F in the game window";
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status.c_str());
+    if (session_) AppendMenuW(menu, MF_STRING, kMenuStop, L"Stop\tCtrl+Alt+F");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    AppendMenuW(menu, MF_STRING, kMenuDda, L"Capture: Desktop Duplication (no border)");
+    AppendMenuW(menu, MF_STRING, kMenuWgc, L"Capture: Windows Graphics Capture");
+    CheckMenuRadioItem(menu, kMenuDda, kMenuWgc, settings_.capture == CaptureMethod::DDA ? kMenuDda : kMenuWgc,
+                       MF_BYCOMMAND);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    AppendMenuW(menu, MF_STRING | check(settings_.clickThrough), kMenuClickThrough, L"Click-through overlay");
+    AppendMenuW(menu, MF_STRING | check(settings_.showStats), kMenuStats, L"Show stats\tCtrl+Alt+O");
+    AppendMenuW(menu, MF_STRING | check(settings_.csvLog), kMenuCsv, L"Write per-frame CSV log");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | check(settings_.genMode >= 2), kMenuGen,
+                L"Frame generation x2 (stage 2: blend)\tCtrl+Alt+G");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    AppendMenuW(menu, MF_STRING, kMenuTestScene,
+                testScene_.IsRunning() ? L"Close test scene" : L"Open test scene (37.5 FPS)");
+    AppendMenuW(menu, MF_STRING, kMenuOpenLogs, L"Open logs folder");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd_);  // без этого меню не закрывается кликом мимо
+    const UINT id = UINT(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_,
+                                        nullptr));
+    PostMessageW(hwnd_, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (id) HandleMenuCommand(id);
+}
+
+void App::HandleMenuCommand(UINT id) {
+    switch (id) {
+        case kMenuStop:
+            StopSession(nullptr);
+            break;
+        case kMenuDda:
+        case kMenuWgc:
+            settings_.capture = id == kMenuWgc ? CaptureMethod::WGC : CaptureMethod::DDA;
+            SaveSettings();
+            RestartSession();
+            break;
+        case kMenuClickThrough:
+            settings_.clickThrough = !settings_.clickThrough;
+            SaveSettings();
+            RestartSession();
+            break;
+        case kMenuStats:
+            settings_.showStats = !settings_.showStats;
+            SaveSettings();
+            if (session_) session_->SetShowStats(settings_.showStats);
+            break;
+        case kMenuCsv:
+            settings_.csvLog = !settings_.csvLog;
+            SaveSettings();
+            RestartSession();
+            break;
+        case kMenuGen:
+            ToggleGeneration();
+            break;
+        case kMenuTestScene:
+            if (testScene_.IsRunning())
+                testScene_.Stop();
+            else
+                testScene_.Start(cmd_.testFps, 1280, 720, cmd_.testGpuLoad);
+            break;
+        case kMenuOpenLogs:
+            ShellExecuteW(nullptr, L"open", logDir_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case kMenuExit:
+            DestroyWindow(hwnd_);
+            break;
+    }
+}
+
+// x1 ↔ x2 на лету, без перезапуска сессии
+void App::ToggleGeneration() {
+    settings_.genMode = settings_.genMode >= 2 ? 1 : 2;
+    SaveSettings();
+    if (session_) session_->SetGenMode(settings_.genMode);
+    Log::Info("Frame generation: {}", settings_.genMode >= 2 ? "x2" : "off (1:1)");
+}
+
+void App::SaveSettings() {
+    if (selfTest_) return;  // самопроверка не трогает настройки пользователя
+    if (!settings_.Save(settingsFile_)) Log::Warn("Failed to save settings.json");
+}
+
+// ---------------------------------------------------------------------------
+// Самопроверка (--selftest N): тестовая сцена → захват → итог в лог
+// ---------------------------------------------------------------------------
+void App::BeginSelfTest() {
+    Log::Info("Self-test: {} s, capture {}", cmd_.selfTestSeconds, CaptureMethodName(settings_.capture));
+    // Захват работает, только когда экран включён: если монитор уснул, DWM ничего не рисует.
+    // Просим систему включить экран и не гасить его, пока идёт проверка.
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    if (!StartSceneProcess()) {
+        exitCode_ = 2;
+        DestroyWindow(hwnd_);
+        return;
+    }
+    // Сцена «поверх всех»: иначе клик в любое другое окно перекроет её, и захват (он видит экран,
+    // а не окно) получит чужую картинку. Оверлей всё равно окажется выше — он тоже TOPMOST
+    // и создаётся позже.
+    SetWindowPos(sceneHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetTimer(hwnd_, kTimerSelfTestStart, 2000, nullptr);  // даём экрану проснуться, а сцене — показать кадры
+}
+
+void App::FinishSelfTest() {
+    const StatsSnapshot s = session_ ? session_->GetStats() : StatsSnapshot{};
+    const int mirror = session_ ? session_->MirrorCheckResult() : -1;
+    const double expectedFps = cmd_.testFps;
+
+    Log::Info("SELF-TEST RESULT: capture {} | game {:.1f} FPS (scene {:.1f}) | output {:.1f} FPS (monitor {:.2f} Hz)",
+              s.capture, s.captureFps, expectedFps, s.outputFps, s.refreshHz);
+    Log::Info("SELF-TEST RESULT: added latency {:.1f} ms = capture {:.1f} + wait {:.1f} + to screen {:.1f} ({})",
+              s.addedLatencyMs, s.latCaptureMs, s.latWaitMs, s.latDisplayMs,
+              s.displayMeasured ? "measured via DXGI" : "estimated");
+    Log::Info("SELF-TEST RESULT: click-through: {} | overlay in own capture (mirror): {} | empty updates: {}",
+              s.clickThrough ? "yes" : "no", mirror == 1 ? "YES — ERROR" : mirror == 0 ? "no" : "not checked",
+              s.skippedUpdates);
+    Log::Info("SELF-TEST RESULT: generation {} | generated {:.1f}/s | duplicates dropped {:.1f}/s | "
+              "GPU frame {:.3f} ms, panel {:.3f} ms{}",
+              s.genMode >= 2 ? "x2" : "off", s.generatedFps, s.duplicatesPerSec, s.gpuFrameMs, s.gpuUiMs,
+              s.genNote.empty() ? "" : " | " + s.genNote);
+
+    // Критерии: захват успевает за сценой; в режиме 1:1 каждый новый кадр выведен (вывод ≈ захват);
+    // добавленная задержка не больше ~1 периода монитора (меньше схема с захватом экрана не даёт;
+    // 2 периода — признак того, что кадры снова простаивают до следующего vblank); нет «зеркала»
+    const double periodMs = s.refreshHz > 0 ? 1000.0 / s.refreshHz : 16.7;
+    // С нагрузкой на GPU сцена сама может не успевать за заданным FPS — тогда этот пункт не проверяем
+    const bool captureOk = cmd_.testGpuLoad > 0 ? s.captureFps > 5.0 : s.captureFps > expectedFps * 0.8;
+    // x2 (если между кадрами сцены есть место): на каждый кадр игры — один промежуточный,
+    // вывод ≈ 2× игра; настоящий кадр придержан на полинтервала, поэтому к задержке добавляется он
+    const bool genExpected = s.genMode >= 2 && s.captureFps > 0 && 1000.0 / s.captureFps >= 1.8 * periodMs * 1.05;
+    const double intervalMs = s.captureFps > 0 ? 1000.0 / s.captureFps : 0.0;
+    const bool outputOk = genExpected ? s.outputFps > s.captureFps * 1.8 && s.generatedFps > s.captureFps * 0.8
+                                      : s.outputFps > s.captureFps * 0.9;
+    const double latencyLimit = periodMs * 1.5 + (genExpected ? intervalMs * 0.5 : 0.0);
+    const bool ok = captureOk && outputOk && s.addedLatencyMs < latencyLimit && mirror != 1;
+    exitCode_ = ok ? 0 : 1;
+    Log::Info("SELF-TEST RESULT: {}", ok ? "OK" : "PROBLEMS FOUND");
+
+    StopSession(nullptr);
+    StopSceneProcess();
+    SetThreadExecutionState(ES_CONTINUOUS);  // экран снова может гаснуть по таймауту
+    DestroyWindow(hwnd_);
+}
+
+// Запустить тестовую сцену отдельным процессом (тот же exe с --scene-only) и дождаться её окна
+bool App::StartSceneProcess() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmdLine =
+        std::format(L"\"{}\" --scene-only --test-fps {} --test-gpu-load {}", exe, cmd_.testFps, cmd_.testGpuLoad);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        Log::Error("Self-test: failed to start the test scene process: {}", GetLastError());
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    sceneProcess_ = pi.hProcess;
+
+    // Ищем окно сцены именно этого процесса (до 5 секунд)
+    for (int i = 0; i < 100 && !sceneHwnd_; ++i) {
+        for (HWND w = FindWindowW(kTestSceneClass, nullptr); w; w = FindWindowExW(nullptr, w, kTestSceneClass, nullptr)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            if (pid == pi.dwProcessId) {
+                sceneHwnd_ = w;
+                break;
+            }
+        }
+        if (!sceneHwnd_) Sleep(50);
+    }
+    if (!sceneHwnd_) {
+        Log::Error("Self-test: the test scene window did not appear");
+        StopSceneProcess();
+        return false;
+    }
+    Log::Info("Self-test: test scene runs as a separate process (pid {}), {:.1f} FPS, GPU load {}",
+              pi.dwProcessId, cmd_.testFps, cmd_.testGpuLoad);
+    return true;
+}
+
+void App::StopSceneProcess() {
+    if (!sceneProcess_) return;
+    if (sceneHwnd_ && IsWindow(sceneHwnd_)) PostMessageW(sceneHwnd_, WM_CLOSE, 0, 0);
+    if (WaitForSingleObject(sceneProcess_, 3000) != WAIT_OBJECT_0) TerminateProcess(sceneProcess_, 1);
+    CloseHandle(sceneProcess_);
+    sceneProcess_ = nullptr;
+    sceneHwnd_ = nullptr;
+}

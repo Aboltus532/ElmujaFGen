@@ -1,0 +1,10 @@
+build/
+logs/
+settings.json
+third_party/nvof/
+release/
+.vs/
+out/
+*.user
+CMakeUserPresets.json
+*.zip

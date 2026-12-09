@@ -1,0 +1,68 @@
+// Сессия = захват одного окна игры + оверлей поверх него.
+//
+// Вся работа с GPU идёт в отдельном рендер-потоке: он создаёт устройство, окно-оверлей,
+// захват и крутит цикл вывода. Главный поток только запускает/останавливает сессию
+// и сообщает, видна ли сейчас игра.
+#pragma once
+
+#include "app/Settings.h"
+#include "app/TargetWindow.h"
+#include "render/StatsOverlay.h"
+
+#include <atomic>
+#include <filesystem>
+#include <future>
+#include <mutex>
+#include <string>
+#include <thread>
+
+struct SessionConfig {
+    TargetInfo target;
+    CaptureMethod capture = CaptureMethod::DDA;
+    bool clickThrough = true;
+    bool showStats = true;
+    bool csvLog = true;
+    std::filesystem::path logDir;
+    bool selfTest = false;  // режим самопроверки: метка в углу + проверка «зеркала»
+    bool diagNoExclude = false;  // диагностика: не скрывать оверлей от захвата (будет «зеркало»)
+    bool diagGpu = false;        // диагностика: когда видеокарта выполняет нашу работу (CSV gpu_done_ms)
+    bool gpuPriority = true;     // поднять приоритет процесса на видеокарте (см. RaiseProcessGpuPriority)
+    int genMode = 2;             // 1 — вывод 1:1, 2 — x2 (между каждыми двумя кадрами игры — промежуточный)
+    bool diagDump = false;       // диагностика: сохранить один промежуточный кадр и его соседей в PNG
+};
+
+class Session {
+public:
+    Session() = default;
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+    ~Session() { Stop(); }
+
+    // Запускает рендер-поток и ждёт, пока он всё создаст. При ошибке — текст в error.
+    bool Start(const SessionConfig& cfg, std::string* error);
+    void Stop();
+
+    bool IsRunning() const { return running_; }  // false — поток завершился (например, потеряно устройство)
+    void SetVisible(bool v) { visible_ = v; }    // игра в фокусе и не свёрнута
+    void SetShowStats(bool v) { showStats_ = v; }
+    void SetGenMode(int mode) { genMode_ = mode; }  // переключение x1/x2 на лету
+    StatsSnapshot GetStats() const;
+
+    // Самопроверка: попал ли оверлей в собственный захват. -1 — не проверяли, 0 — нет, 1 — да
+    int MirrorCheckResult() const { return mirror_; }
+
+private:
+    void RenderThread(std::promise<std::string> initResult);
+
+    SessionConfig cfg_;
+    std::thread thread_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> running_{false};
+    std::atomic<bool> visible_{true};
+    std::atomic<bool> showStats_{true};
+    std::atomic<int> mirror_{-1};
+    std::atomic<int> genMode_{2};
+
+    mutable std::mutex statsMutex_;
+    StatsSnapshot stats_;
+};
