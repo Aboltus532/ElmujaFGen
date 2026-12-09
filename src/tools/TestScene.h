@@ -13,6 +13,14 @@
 
 inline constexpr wchar_t kTestSceneClass[] = L"ElmujaFGenTestScene";
 
+struct ID3D11DeviceContext1;
+struct ID3D11RenderTargetView;
+
+// Кадр тестовой сцены на момент t секунд (положение всего зависит только от времени).
+// Рисует и окно сцены, и стенд качества интерполяции (--flow-test): там по нему строится эталонный
+// промежуточный кадр.
+void DrawTestScene(ID3D11DeviceContext1* ctx, ID3D11RenderTargetView* rtv, int w, int h, double t);
+
 class TestScene {
 public:
     TestScene() = default;

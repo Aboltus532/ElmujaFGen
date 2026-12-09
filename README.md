@@ -8,15 +8,17 @@ the game window and shows it — with generated in-between frames — in its own
 **Nothing is injected into the game process**: no DLLs, no hooks, no memory reading, no file changes.
 Capture uses standard Windows APIs (DXGI Desktop Duplication or Windows Graphics Capture).
 
-> **Status: early development (stage 2 of 6).** The generated frame is currently a simple 50/50 **blend**
-> of the two neighbouring game frames, so moving objects ghost. Optical-flow interpolation is the next stage.
+> **Status: early development (stage 3 of 6).** The generated frame is built by **optical flow**
+> (compute shaders, works on any DirectX 11 GPU): every pixel is taken from where it moved in the two
+> neighbouring game frames, so moving objects no longer ghost. Edges of fast-moving objects can still
+> show small artifacts; HUD handling and scene cuts come in stage 4.
 
 | Stage | What | Status |
 |---|---|---|
 | 1 | Capture → 1:1 overlay → added-latency measurement | done |
 | 2 | Duplicate-frame filter, **x2** mode (blend), output pacing, GPU timestamps to CSV | done |
-| 3 | Optical flow (NVIDIA Optical Flow / compute shader) + warping | next |
-| 4 | HUD mask, scene-cut detection | planned |
+| 3 | Optical flow (compute shaders) + interpolation | done (NVIDIA Optical Flow hardware path: planned) |
+| 4 | HUD mask, scene-cut detection | next |
 | 5 | Pacing, VRR / G-Sync, x2 / x3 | planned |
 | 6 | Settings UI, profiles, profiling and optimization | planned |
 
@@ -59,7 +61,8 @@ logs in the `logs` folder.
   In 1:1 mode about one refresh period (~13 ms at 75 Hz). With x2, **half the game frame interval** is added
   on top: the generated frame is shown first, so the real one is held back (game at 30 FPS → +16.7 ms).
   Every "between two frames" generator works this way. A `~` means the `to screen` part is estimated.
-- **GPU (ElmujaFGen)** — GPU time spent on our frame (copy or blend) and on the panel.
+- **GPU** — GPU time per generated frame (luma pyramid + optical flow in both directions + interpolation),
+  the average over all presented frames, and the stats panel.
 
 Tips to reduce the game's own latency: enable NVIDIA Reflex in the game if available (or set Low Latency
 Mode = Ultra in the NVIDIA Control Panel), turn off in-game VSync (in borderless mode there is no tearing
@@ -80,12 +83,32 @@ The scene runs as a separate process (`--scene-only`, log in `logs\testscene.log
 
 The release zip also contains `selftest.cmd`, which runs both checks and opens the log.
 
+### Interpolation quality test
+
+`--flow-test [WxH]` needs no game, no capture and no window. It renders the test scene at times t0 and t0+Δ
+(frames A and B) and a **reference** frame at t0+Δ/2, builds the generated frame and compares it with the
+reference (PSNR, higher is better) — next to simple blending and to repeating frame A. GPU time per stage
+is measured too. Results go to `logs\flowtest.log`, the frames of the first case to `logs\flowtest_*.png`.
+
+```powershell
+.\ElmujaFGen.exe --flow-test 2560x1440
+```
+
+On an RTX 3070 Ti (moving pixels, 16 cases at 30 and 20 game FPS):
+
+| Resolution | Optical flow | Blend | Repeat frame | GPU per generated frame |
+|---|---|---|---|---|
+| 1920×1080 | 24.2 dB | 12.0 dB | 9.7 dB | 1.7–1.9 ms |
+| 2560×1440 | 22.6 dB | 12.1 dB | 9.9 dB | 2.9 ms |
+
 | Option | Meaning |
 |---|---|
 | `--selftest N` | run the self-test for N seconds and exit (exit code 0 = OK) |
 | `--capture dda\|wgc`, `--mode x1\|x2`, `--click-through on\|off` | override settings |
 | `--test-scene`, `--test-fps F` | open the test scene / set its frame rate |
 | `--test-gpu-load N` | synthetic GPU load in the test scene (N × 64 MB copies per frame) |
+| `--interp blend` | build the generated frame by blending instead of optical flow (for comparison) |
+| `--flow-test [WxH]` | interpolation quality test (see above) |
 | `--diag-dump` | save one generated frame and both neighbours to `logs\dump_*.png` |
 | `--diag-gpu` | measure when the GPU actually finished our work (`gpu_done_ms` in the CSV) |
 | `--gpu-priority off` | don't raise ElmujaFGen's GPU scheduling priority (for comparison) |
@@ -130,12 +153,18 @@ The result is a single `build\Release\ElmujaFGen.exe` (static CRT, no DLLs next 
 - `logs\capture_*.csv` — one row per presented frame: `present_id`, `present_ms`, `kind`
   (`real` / `gen` / `repeat`), `t`, `frame_id`, `new_frame`, `capture_ms`, `arrival_ms`, `display_ms`,
   `added_latency_ms`, `gpu_done_ms`. Times are in ms from the session start.
-- `logs\gpu_*.csv` — GPU timestamps (D3D11 timestamp queries) per presented frame: `frame_ms`
-  (copy or blend), `ui_ms` (stats panel), `total_ms`.
+- `logs\gpu_*.csv` — GPU timestamps (D3D11 timestamp queries) per presented frame: `pyramid_ms`
+  (luma pyramid of a new game frame), `flow_ms` (optical flow A→B and B→A), `frame_ms` (interpolation,
+  blend or copy), `ui_ms` (stats panel), `total_ms`.
 
 ## Known limitations
 
-- **Blend, not interpolation yet** — moving objects ghost (stage 3 fixes this).
+- **Edges of fast objects.** Flow is estimated for 8×8 blocks, so a narrow band next to a fast-moving
+  object (where the background is visible in only one of the two frames) can look jagged.
+- **Large motion.** Motion up to ~128 px between game frames is found reliably; faster pans fall back
+  to the best block match and may smear.
+- **Optical flow runs on the same GPU queue as the game** (~1.7 ms per generated frame at 1080p).
+  The NVIDIA Optical Flow hardware engine (separate from the 3D queue) is planned as an alternative path.
 - **x2 only for games up to ~1/1.8 of the refresh rate**; faster games are shown 1:1 (fractional
   generation is stage 5).
 - **Fixed refresh pacing.** Frames are shown for whole refresh periods: at 30 FPS on 75 Hz generated and
@@ -162,14 +191,19 @@ src/
   render/GpuDevice.*        D3D11 devices on the monitor's GPU, GPU priority
   render/Overlay.*          topmost overlay window + flip-model swap chain
   render/StatsOverlay.*     stats panel (Dear ImGui)
-  render/Interpolator.*     generated frame (stage 2: blend)
+  render/OpticalFlow.*      optical flow: luma pyramid + coarse-to-fine 8×8 block search (compute)
+  render/Interpolator.*     generated frame: interpolation by flow (or blend)
   render/GpuProfiler.*      per-stage GPU timestamps
   render/FrameDump.*        diagnostics: frame to PNG
   pipeline/Session.*        render thread: capture → generation and pacing → output → latency → CSV
   tools/TestScene.*         test "game" for checks without a game
+  tools/FlowTest.*          interpolation quality test with a reference frame (--flow-test)
 shaders/
-  Blend.hlsl                blend of two frames
+  Blend.hlsl                blend of two frames (+ fullscreen triangle)
   DuplicateCheck.hlsl       "same frame or new?"
+  Pyramid.hlsl              frame → luma pyramid
+  FlowSearch.hlsl           block search on one pyramid level
+  Interpolate.hlsl          generated frame: per-pixel choice of the motion vector, sampling A and B
 ```
 
 Threads: main (tray, hotkeys) · render (overlay, all GPU work) · capture (DDA thread or WGC thread pool).

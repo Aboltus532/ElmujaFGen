@@ -22,6 +22,7 @@ struct CommandLine {
     std::optional<bool> clickThrough;      // --click-through on|off
     std::optional<int> genMode;            // --mode x1|x2
     bool diagDump = false;                 // --diag-dump : сохранить один промежуточный кадр и соседей в PNG
+    bool useBlend = false;                 // --interp blend|flow : промежуточный кадр смешиванием (для сравнения)
     bool diagNoExclude = false;            // --diag-no-exclude : не скрывать оверлей от DDA (диагностика)
     bool diagGpu = false;                  // --diag-gpu : замер, когда GPU выполняет нашу работу
     bool gpuPriority = true;               // --gpu-priority on|off (диагностика)
@@ -29,6 +30,8 @@ struct CommandLine {
     double testFps = 37.5;                 // --test-fps 40
     int testGpuLoad = 0;                   // --test-gpu-load 100 (нагрузка на GPU в тестовой сцене)
     bool sceneOnly = false;                // --scene-only : служебный — только тестовая сцена (процесс «игры»)
+    bool flowTest = false;                 // --flow-test [ШxВ] : стенд качества интерполяции (logs/flowtest.log)
+    int flowTestW = 1920, flowTestH = 1080;
 
     static CommandLine Parse();
 };
@@ -36,6 +39,8 @@ struct CommandLine {
 // Служебный режим --scene-only: тестовая сцена в отдельном процессе. Самопроверка запускает её так,
 // чтобы «игра» была чужим процессом, как в жизни (важно для приоритетов на видеокарте).
 int RunTestSceneProcess(const CommandLine& cmd);
+// Стенд качества интерполяции (--flow-test): см. tools/FlowTest.h
+int RunFlowTestProcess(const CommandLine& cmd);
 
 class App {
 public:

@@ -10,6 +10,7 @@
 #include "render/GpuDevice.h"
 #include "render/GpuProfiler.h"
 #include "render/Interpolator.h"
+#include "render/OpticalFlow.h"
 #include "render/Overlay.h"
 
 #include <dwmapi.h>
@@ -106,8 +107,10 @@ struct StatsWindow {
     double sumCapture = 0, sumWait = 0, sumDisplay = 0;
     int latSamples = 0;
     int measuredSamples = 0;
-    double sumGpuFrame = 0, sumGpuUi = 0;  // GPU-таймстемпы: построение кадра и панель статистики
+    double sumGpuFrame = 0, sumGpuUi = 0;  // GPU-таймстемпы: наша работа над кадром и панель статистики
     int gpuProfSamples = 0;
+    double sumGpuGen = 0;  // то же только для промежуточных кадров (пирамида + поток + интерполяция)
+    int gpuGenSamples = 0;
     // Диагностика: где рендер-поток теряет время
     int waitTimeouts = 0;
     double maxWaitMs = 0, maxPresentMs = 0;
@@ -195,6 +198,8 @@ void Session::RenderThread(std::promise<std::string> initResult) {
     Overlay overlay;
     StatsOverlay statsUi;
     Interpolator interp;
+    OpticalFlow flow;
+    bool flowOk = false;
     GpuProfiler profiler;
     CsvLog csv, gpuCsv;
     std::unique_ptr<ICapture> capture;
@@ -211,6 +216,9 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         if (!dedup.Init(captureGpu.device.Get(), captureGpu.context.Get(), w, h))
             return "Failed to create the duplicate-frame filter.";
         if (!interp.Init(gpu.device.Get())) return "Failed to create the frame generation shaders.";
+        // Оптический поток не обязателен: если не создался — промежуточный кадр будет смешиванием
+        flowOk = !cfg.useBlend && flow.Init(gpu.device.Get(), w, h);
+        if (!cfg.useBlend && !flowOk) Log::Warn("Optical flow unavailable — falling back to blending");
         profiler.Init(gpu.device.Get(), gpu.context.Get());  // без профайлера тоже работаем
 
         OverlayOptions oo;
@@ -237,7 +245,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             else
                 Log::Warn("Failed to open CSV log {}", ToUtf8(file.wstring()));
             // Бенчмарк: время GPU по стадиям для каждого выведенного кадра
-            gpuCsv.Open(cfg.logDir / std::format("gpu_{}.csv", stamp), "present_id,kind,frame_ms,ui_ms,total_ms");
+            gpuCsv.Open(cfg.logDir / std::format("gpu_{}.csv", stamp), "present_id,kind,pyramid_ms,flow_ms,frame_ms,ui_ms,total_ms");
         }
         return {};
     }();
@@ -262,9 +270,10 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         stats_.height = overlay.Height();
         stats_.refreshHz = 1000.0 / periodMs;
         stats_.clickThrough = overlay.ClickThroughActive();
+        stats_.method = flowOk ? "optical flow" : "blend";
     }
-    Log::Info("Session started: monitor {:.2f} Hz ({:.3f} ms), generation {}", 1000.0 / periodMs, periodMs,
-              cfg.genMode >= 2 ? "x2 (blend)" : "off");
+    Log::Info("Session started: monitor {:.2f} Hz ({:.3f} ms), generation {}, generated frame: {}", 1000.0 / periodMs,
+              periodMs, cfg.genMode >= 2 ? "x2" : "off", flowOk ? "optical flow" : "blend");
     running_ = true;
     initResult.set_value({});  // успех — главный поток может продолжать
 
@@ -281,6 +290,8 @@ void Session::RenderThread(std::promise<std::string> initResult) {
     bool warnedTimestamps = false;
     bool warnedFrameStats = false;
     bool dumped = false;
+    // Пирамиды яркости (их две у OpticalFlow): номер кадра игры в каждой; ~0 — пусто
+    uint64_t pyrFrame[2] = {~0ull, ~0ull};
     UINT displayedCount = 0;    // номер последнего Present, который уже на экране (по статистике DXGI)
     bool displayedKnown = false;
     int64_t lastSkipQpc = 0;  // когда последний раз пропускали кадр ради очереди
@@ -356,12 +367,18 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         while (profiler.Poll(&r)) {
             const auto kind = PresentKind(r.tag & 3);
             const uint64_t presentId = r.tag >> 2;
-            win.sumGpuFrame += r.ms[0];
-            win.sumGpuUi += r.stamps > 1 ? r.ms[1] : 0.0f;
+            // Стадии: 0 — пирамида, 1 — поток, 2 — сам кадр (интерполяция, смешивание или копия), 3 — панель
+            const float ours = r.ms[0] + r.ms[1] + r.ms[2];
+            win.sumGpuFrame += ours;
+            win.sumGpuUi += r.ms[3];
             ++win.gpuProfSamples;
+            if (kind == PresentKind::Generated) {
+                win.sumGpuGen += ours;
+                ++win.gpuGenSamples;
+            }
             if (gpuCsv.IsOpen())
-                gpuCsv.WriteLine(std::format("{},{},{:.4f},{:.4f},{:.4f}", presentId, KindName(kind), r.ms[0],
-                                             r.stamps > 1 ? r.ms[1] : 0.0f, r.totalMs));
+                gpuCsv.WriteLine(std::format("{},{},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}", presentId, KindName(kind),
+                                             r.ms[0], r.ms[1], r.ms[2], r.ms[3], r.totalMs));
         }
     };
 
@@ -399,6 +416,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             s.gpuFrameMs = win.sumGpuFrame / win.gpuProfSamples;
             s.gpuUiMs = win.sumGpuUi / win.gpuProfSamples;
         }
+        if (win.gpuGenSamples > 0) s.gpuGenMs = win.sumGpuGen / win.gpuGenSamples;
         s.skippedUpdates = capture->SkippedUpdates();
         {
             std::lock_guard lock(statsMutex_);
@@ -407,19 +425,19 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         if (cfg.selfTest)
             Log::Info("diag: game {:.1f} FPS, output {:.1f} FPS (generated {:.1f}, skipped {}, "
                       "real dropped {}, real superseded {}), duplicates dropped {:.1f}/s, max wait {:.1f} ms, "
-                      "GPU frame {:.3f} ms",
+                      "GPU per generated frame {:.3f} ms",
                       s.captureFps, s.outputFps, s.generatedFps, win.skippedGen, win.dropped, win.superseded,
-                      s.duplicatesPerSec, win.maxWaitMs, s.gpuFrameMs);
+                      s.duplicatesPerSec, win.maxWaitMs, s.gpuGenMs);
         // В обычной сессии — короткая сводка раз в kLogSummaryEverySec секунд: по логу видно,
         // как шла игра, без разбора CSV
         totals.skippedGen += win.skippedGen;
         totals.dropped += win.dropped;
         if (!cfg.selfTest && ++publishCount % kLogSummaryEverySec == 0)
             Log::Info("summary: game {:.1f} FPS, output {:.1f} FPS, generated {:.1f}/s, latency {:.1f} ms "
-                      "(wait {:.1f} + to screen {:.1f}), GPU frame {:.2f} ms, duplicates {:.1f}/s | since start: "
+                      "(wait {:.1f} + to screen {:.1f}), GPU per generated frame {:.2f} ms, duplicates {:.1f}/s | since start: "
                       "generated skipped {}, real dropped {}{}",
                       s.captureFps, s.outputFps, s.generatedFps, s.addedLatencyMs, s.latWaitMs, s.latDisplayMs,
-                      s.gpuFrameMs, s.duplicatesPerSec, totals.skippedGen, totals.dropped,
+                      s.gpuGenMs, s.duplicatesPerSec, totals.skippedGen, totals.dropped,
                       s.genNote.empty() ? "" : " | " + s.genNote);
         if (win.gpuSamples > 0)
             Log::Info("GPU diag: our work finished {:.1f} ms after Present (average), "
@@ -456,6 +474,22 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             finishPresent(pending.front());
             pending.pop_front();
         }
+    };
+
+    // Пирамида яркости для кадра f (если ещё не построена). Возвращает её номер или −1.
+    // Пирамида строится один раз на кадр игры: для пары (prev, cur) новой нужна только пирамида cur.
+    auto ensurePyramid = [&](const HeldFrame& f) -> int {
+        if (f.slot < 0) return -1;
+        for (int i = 0; i < 2; ++i)
+            if (pyrFrame[i] == f.meta.frameId) return i;
+        // Занимаем слот, где не лежит второй кадр пары
+        const uint64_t keep = f.meta.frameId == cur.meta.frameId ? prev.meta.frameId : cur.meta.frameId;
+        const int slot = pyrFrame[0] == keep ? 1 : 0;
+        if (!ring.BeginRead(f.slot)) return -1;
+        flow.BuildPyramid(gpu.context.Get(), ring.Srv(f.slot), slot);
+        ring.EndRead(f.slot);
+        pyrFrame[slot] = f.meta.frameId;
+        return slot;
     };
 
     // Новый кадр игры в кольце? Тогда cur → prev, новый → cur
@@ -598,11 +632,35 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         overlay.SwapChain()->GetLastPresentCount(&lastCount);
         bool rendered = false;
         profiler.Begin(uint64_t(lastCount + 1) << 2 | uint64_t(kind));  // метка: номер Present и тип кадра
+
+        // 3а) Пирамида яркости нового кадра игры (при x2): нужна этой паре кадров и следующей,
+        //     где этот кадр станет «предыдущим» — поэтому строим её даже без промежуточного кадра
+        if (flowOk && mode >= 2 && newArrived) ensurePyramid(cur);
+        profiler.Stamp(0);
+
+        // 3б) Оптический поток в обе стороны: A→B и B→A (для выбора вектора в каждой точке)
+        int pyrA = -1, pyrB = -1;
+        if (flowOk && kind == PresentKind::Generated) {
+            pyrA = ensurePyramid(prev);
+            pyrB = ensurePyramid(cur);
+            if (pyrA >= 0 && pyrB >= 0) {
+                flow.Compute(ctx, pyrA, pyrB, 0);
+                flow.Compute(ctx, pyrB, pyrA, 1);
+            }
+        }
+        profiler.Stamp(1);
+
+        // 3в) Сам кадр: промежуточный (по потоку, а без него — смешиванием) или копия настоящего
         if (kind == PresentKind::Generated) {
             if (ring.BeginRead(prev.slot)) {
                 if (ring.BeginRead(cur.slot)) {
-                    interp.Blend(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot), t, overlay.BackBufferRtv(),
-                                 overlay.Width(), overlay.Height());
+                    if (pyrA >= 0 && pyrB >= 0)
+                        interp.Interpolate(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot), flow.Flow(0), flow.Flow(1),
+                                           flow.Luma(pyrA), flow.Luma(pyrB), flow.GridWidth(), flow.GridHeight(), t,
+                                           overlay.BackBufferRtv(), overlay.Width(), overlay.Height());
+                    else
+                        interp.Blend(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot), t, overlay.BackBufferRtv(),
+                                     overlay.Width(), overlay.Height());
                     ring.EndRead(cur.slot);
                     rendered = true;
                 }
@@ -619,7 +677,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
                 ctx->ClearRenderTargetView(overlay.BackBufferRtv(), black);
             }
         }
-        profiler.Stamp(0);
+        profiler.Stamp(2);
 
         // Диагностика --diag-dump: один промежуточный кадр и оба его соседа — в PNG
         if (cfg.diagDump && !dumped && kind == PresentKind::Generated && QpcToMs(QpcNow() - sessionStart) > 3000.0) {
@@ -641,7 +699,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             const StatsSnapshot s = GetStats();
             statsUi.Render(overlay.BackBufferRtv(), overlay.Width(), overlay.Height(), s, showStats_, cfg.selfTest);
         }
-        profiler.Stamp(1);
+        profiler.Stamp(3);
         profiler.End();
 
         // 5) Present с VSync: кадр уйдёт в ближайшую композицию DWM (VRR — на этапе 5)

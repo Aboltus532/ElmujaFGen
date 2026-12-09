@@ -35,15 +35,39 @@ void Fill(ID3D11DeviceContext1* ctx, ID3D11RenderTargetView* rtv, const float (&
     if (!rects.empty()) ctx->ClearView(rtv, color, rects.data(), UINT(rects.size()));
 }
 
+}  // namespace
+
 // Рисуем без шейдеров: ClearView умеет заливать список прямоугольников.
 // Пурпурный цвет не используем — он зарезервирован под маркер самопроверки.
-void DrawScene(ID3D11DeviceContext1* ctx, ID3D11RenderTargetView* rtv, int w, int h, double t) {
+void DrawTestScene(ID3D11DeviceContext1* ctx, ID3D11RenderTargetView* rtv, int w, int h, double t) {
     const float background[4] = {0.12f, 0.13f, 0.18f, 1};
     ctx->ClearView(rtv, background, nullptr, 0);
+    const int bandTop = h * 2 / 3;
+
+    // 0) «Текстура» фона в верхних двух третях: поле плиток разных оттенков, плывущее по диагонали
+    //    (60 и 30 пикселей в секунду), как фон в настоящей игре. Оптическому потоку нужно за что-то
+    //    цепляться: на однотонном фоне любой сдвиг выглядит одинаково. Полоса и квадрат едут поверх —
+    //    заодно проверяются перекрытия.
+    {
+        const int tile = 24;
+        const int ox = int(t * 60.0), oy = int(t * 30.0);
+        const int sx = ox % tile, sy = oy % tile, baseCol = ox / tile, baseRow = oy / tile;
+        static const float palette[6][4] = {{0.16f, 0.18f, 0.26f, 1}, {0.28f, 0.20f, 0.18f, 1},
+                                            {0.20f, 0.30f, 0.22f, 1}, {0.33f, 0.33f, 0.36f, 1},
+                                            {0.10f, 0.11f, 0.14f, 1}, {0.38f, 0.29f, 0.14f, 1}};
+        std::vector<D3D11_RECT> rects[6];
+        for (int row = -1; row * tile + sy < bandTop; ++row)
+            for (int col = -1; col * tile + sx < w; ++col) {
+                const int x = col * tile + sx, y = row * tile + sy;
+                // Цвет плитки зависит от её «мирового» номера — плитка едет вместе со своим цветом
+                const uint32_t hash = uint32_t(col - baseCol) * 73856093u ^ uint32_t(row - baseRow) * 19349663u;
+                rects[(hash >> 7) % 6].push_back(ClipRect(x, y, x + tile, y + tile, w, bandTop));
+            }
+        for (int i = 0; i < 6; ++i) Fill(ctx, rtv, palette[i], rects[i]);
+    }
 
     // 1) Бегущая «шахматка» в нижней трети — много мелких деталей для оптического потока
     const int cell = 40;
-    const int bandTop = h * 2 / 3;
     const int scroll = int(std::fmod(t * 120.0, cell * 2.0));  // 120 пикселей в секунду
     std::vector<D3D11_RECT> checker;
     for (int row = 0; bandTop + row * cell < h; ++row)
@@ -78,8 +102,6 @@ void DrawScene(ID3D11DeviceContext1* ctx, ID3D11RenderTargetView* rtv, int w, in
          {ClipRect(w - 220, 20, w - 20, 28, w, h), ClipRect(w - 220, 36, w - 60, 44, w, h),
           ClipRect(w - 220, 52, w - 100, 60, w, h)});
 }
-
-}  // namespace
 
 bool TestScene::Start(double fps, int width, int height, int gpuLoad) {
     Stop();
@@ -225,7 +247,7 @@ void TestScene::ThreadMain(double fps, int width, int height, int gpuLoad, std::
         }
 
         for (int i = 0; i < gpuLoad; ++i) context->CopyResource(loadTex[i & 1].Get(), loadTex[(i + 1) & 1].Get());
-        DrawScene(ctx1.Get(), rtv.Get(), width, height, QpcToMs(QpcNow() - start) / 1000.0);
+        DrawTestScene(ctx1.Get(), rtv.Get(), width, height, QpcToMs(QpcNow() - start) / 1000.0);
         swapChain->Present(0, 0);  // без VSync: темп задаём сами
 
         // Контроль: реальная частота сцены (первые несколько отчётов)

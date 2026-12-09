@@ -20,7 +20,9 @@ struct StatsSnapshot {
     bool dedupOn = false;         // фильтр повторов включён
     int genMode = 1;              // 1 — вывод 1:1, 2 — x2
     std::string genNote;          // почему генерация сейчас не работает (пусто — работает)
-    double gpuFrameMs = 0;        // GPU: построение кадра (копия или промежуточный)
+    double gpuFrameMs = 0;        // GPU: наша работа над кадром, в среднем по всем выведенным
+    double gpuGenMs = 0;          // GPU: на один промежуточный кадр (пирамида + поток + интерполяция)
+    std::string method;           // чем строится промежуточный кадр: optical flow / blend
     double gpuUiMs = 0;           // GPU: панель статистики
 
     // Задержка, которую добавляет ElmujaFGen: когда кадр появился у нас на экране

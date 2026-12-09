@@ -29,6 +29,7 @@ struct SessionConfig {
     bool gpuPriority = true;     // поднять приоритет процесса на видеокарте (см. RaiseProcessGpuPriority)
     int genMode = 2;             // 1 — вывод 1:1, 2 — x2 (между каждыми двумя кадрами игры — промежуточный)
     bool diagDump = false;       // диагностика: сохранить один промежуточный кадр и его соседей в PNG
+    bool useBlend = false;       // промежуточный кадр — смешиванием, а не по оптическому потоку (--interp blend)
 };
 
 class Session {

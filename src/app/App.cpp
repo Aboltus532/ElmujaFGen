@@ -2,6 +2,7 @@
 
 #include "common/Common.h"
 #include "common/Log.h"
+#include "tools/FlowTest.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -70,6 +71,8 @@ CommandLine CommandLine::Parse() {
             cl.testFps = std::max(5.0, _wtof(argv[++i]));
         else if (a == L"--mode" && hasValue)
             cl.genMode = std::wstring(argv[++i]) == L"x1" ? 1 : 2;
+        else if (a == L"--interp" && hasValue)
+            cl.useBlend = std::wstring(argv[++i]) == L"blend";
         else if (a == L"--diag-dump")
             cl.diagDump = true;
         else if (a == L"--diag-gpu")
@@ -78,6 +81,15 @@ CommandLine CommandLine::Parse() {
             cl.gpuPriority = std::wstring(argv[++i]) != L"off";
         else if (a == L"--scene-only")
             cl.sceneOnly = true;
+        else if (a == L"--flow-test") {
+            cl.flowTest = true;
+            int fw = 0, fh = 0;  // необязательный размер: --flow-test 2560x1440
+            if (hasValue && swscanf_s(argv[i + 1], L"%dx%d", &fw, &fh) == 2 && fw >= 64 && fh >= 64) {
+                cl.flowTestW = fw;
+                cl.flowTestH = fh;
+                ++i;
+            }
+        }
         else if (a == L"--test-gpu-load" && hasValue)
             cl.testGpuLoad = std::clamp(_wtoi(argv[++i]), 0, 2000);
     }
@@ -101,6 +113,20 @@ int RunTestSceneProcess(const CommandLine& cmd) {
     return code;
 }
 
+int RunFlowTestProcess(const CommandLine& cmd) {
+    const std::filesystem::path logDir = ExeDirectory() / L"logs";
+    std::error_code ec;
+    std::filesystem::create_directories(logDir, ec);
+    std::filesystem::remove(logDir / L"flowtest.log", ec);  // каждый прогон стенда — с чистого лога
+    Log::Init(logDir / L"flowtest.log");
+    Log::Info("==== ElmujaFGen {} flow test ====", FG_VERSION);
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // WIC — для PNG
+    const int code = RunFlowTest(logDir, cmd.flowTestW, cmd.flowTestH);
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    Log::Shutdown();
+    return code;
+}
+
 // ---------------------------------------------------------------------------
 // Запуск и цикл сообщений
 // ---------------------------------------------------------------------------
@@ -114,7 +140,7 @@ int App::Run(const CommandLine& cmd) {
     std::error_code ec;
     std::filesystem::create_directories(logDir_, ec);
     Log::Init(logDir_ / L"elmujafgen.log");
-    Log::Info("==== ElmujaFGen {} (stage 2) started ====", FG_VERSION);
+    Log::Info("==== ElmujaFGen {} (stage 3) started ====", FG_VERSION);
 
     settings_.Load(settingsFile_);
     if (cmd.capture) settings_.capture = *cmd.capture;
@@ -264,6 +290,7 @@ bool App::StartSession(HWND hwnd) {
     cfg.diagGpu = cmd_.diagGpu;
     cfg.genMode = settings_.genMode;
     cfg.diagDump = cmd_.diagDump;
+    cfg.useBlend = cmd_.useBlend;
 
     Log::Info("Start: {} \"{}\", {}x{} at ({}, {}), capture {}", ToUtf8(t.exeName), ToUtf8(t.title), t.Width(),
               t.Height(), t.captureRect.left, t.captureRect.top, CaptureMethodName(cfg.capture));
@@ -382,7 +409,7 @@ void App::ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | check(settings_.csvLog), kMenuCsv, L"Write per-frame CSV log");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | check(settings_.genMode >= 2), kMenuGen,
-                L"Frame generation x2 (stage 2: blend)\tCtrl+Alt+G");
+                L"Frame generation x2\tCtrl+Alt+G");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING, kMenuTestScene,
@@ -492,8 +519,9 @@ void App::FinishSelfTest() {
               s.clickThrough ? "yes" : "no", mirror == 1 ? "YES — ERROR" : mirror == 0 ? "no" : "not checked",
               s.skippedUpdates);
     Log::Info("SELF-TEST RESULT: generation {} | generated {:.1f}/s | duplicates dropped {:.1f}/s | "
-              "GPU frame {:.3f} ms, panel {:.3f} ms{}",
-              s.genMode >= 2 ? "x2" : "off", s.generatedFps, s.duplicatesPerSec, s.gpuFrameMs, s.gpuUiMs,
+              "GPU per generated frame {:.3f} ms, all frames {:.3f} ms, panel {:.3f} ms{}",
+              s.genMode >= 2 ? "x2 (" + s.method + ")" : std::string("off"), s.generatedFps, s.duplicatesPerSec,
+              s.gpuGenMs, s.gpuFrameMs, s.gpuUiMs,
               s.genNote.empty() ? "" : " | " + s.genNote);
 
     // Критерии: захват успевает за сценой; в режиме 1:1 каждый новый кадр выведен (вывод ≈ захват);

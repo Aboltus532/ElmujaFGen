@@ -11,6 +11,7 @@
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const CommandLine cmd = CommandLine::Parse();
     if (cmd.sceneOnly) return RunTestSceneProcess(cmd);  // служебный процесс самопроверки, без трея
+    if (cmd.flowTest) return RunFlowTestProcess(cmd);    // стенд качества интерполяции, без окон
 
     // Только один экземпляр: два оверлея друг на друге ни к чему
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\ElmujaFGen.SingleInstance");

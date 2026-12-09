@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(ElmujaFGen VERSION 0.2.3 LANGUAGES CXX)
+project(ElmujaFGen VERSION 0.3.0 LANGUAGES CXX)
 
 # --- Общие настройки компилятора ---
 set(CMAKE_CXX_STANDARD 20)
@@ -43,6 +43,10 @@ endfunction()
 fg_shader(Blend.hlsl VSMain vs_5_0)
 fg_shader(Blend.hlsl PSMain ps_5_0)
 fg_shader(DuplicateCheck.hlsl CSMain cs_5_0)
+fg_shader(Pyramid.hlsl LumaCS cs_5_0)
+fg_shader(Pyramid.hlsl DownCS cs_5_0)
+fg_shader(FlowSearch.hlsl CSMain cs_5_0)
+fg_shader(Interpolate.hlsl PSMain ps_5_0)
 
 add_executable(ElmujaFGen WIN32 ${FG_SOURCES} ${FG_SHADER_HEADERS} res/app.manifest)
 target_include_directories(ElmujaFGen PRIVATE src ${CMAKE_BINARY_DIR}/generated)
