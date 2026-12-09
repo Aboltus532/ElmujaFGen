@@ -1,4 +1,4 @@
-// FrameGen — генератор кадров поверх окна игры.
+// ElmujaFGen — генератор кадров поверх окна игры.
 // Этап 1: захват окна и вывод в оверлей 1:1 с замером добавленной задержки.
 // Этап 2: фильтр повторных кадров, x2 (промежуточный кадр — смешивание), пейсинг, GPU-таймстемпы.
 //
@@ -13,9 +13,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (cmd.sceneOnly) return RunTestSceneProcess(cmd);  // служебный процесс самопроверки, без трея
 
     // Только один экземпляр: два оверлея друг на друге ни к чему
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\FrameGen.SingleInstance");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\ElmujaFGen.SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        MessageBoxW(nullptr, L"FrameGen is already running — look for its icon in the tray.", L"FrameGen", MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"ElmujaFGen is already running — look for its icon in the tray.", L"ElmujaFGen", MB_ICONINFORMATION);
         if (mutex) CloseHandle(mutex);
         return 0;
     }

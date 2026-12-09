@@ -1,6 +1,6 @@
 {
-  "name": "framegen",
-  "version-string": "0.2.2",
+  "name": "elmujafgen",
+  "version-string": "0.2.3",
   "description": "Frame generation overlay for games (no injection)",
   "dependencies": [
     {

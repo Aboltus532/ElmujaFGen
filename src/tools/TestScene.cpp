@@ -102,7 +102,7 @@ void TestScene::Stop() {
 }
 
 void TestScene::ThreadMain(double fps, int width, int height, int gpuLoad, std::promise<HWND> ready) {
-    SetThreadDescription(GetCurrentThread(), L"FrameGen: test scene");
+    SetThreadDescription(GetCurrentThread(), L"ElmujaFGen: test scene");
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -121,7 +121,7 @@ void TestScene::ThreadMain(double fps, int width, int height, int gpuLoad, std::
     const int x = work.left + (work.right - work.left - winW) / 2;
     const int y = work.top + (work.bottom - work.top - winH) / 2;
 
-    const std::wstring title = std::format(L"FrameGen — test scene ({:.1f} FPS)", fps);
+    const std::wstring title = std::format(L"ElmujaFGen — test scene ({:.1f} FPS)", fps);
     HWND hwnd = CreateWindowExW(0, kTestSceneClass, title.c_str(), style, x, y, winW, winH, nullptr, nullptr,
                                 GetModuleHandleW(nullptr), nullptr);
     if (!hwnd) {

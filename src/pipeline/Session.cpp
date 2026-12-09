@@ -182,7 +182,7 @@ StatsSnapshot Session::GetStats() const {
 }
 
 void Session::RenderThread(std::promise<std::string> initResult) {
-    SetThreadDescription(GetCurrentThread(), L"FrameGen: render");
+    SetThreadDescription(GetCurrentThread(), L"ElmujaFGen: render");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // нужно для WinRT (WGC) и WIC
 
@@ -245,7 +245,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
     if (!initError.empty()) {
         capture.reset();
         if (SUCCEEDED(coHr)) CoUninitialize();
-        initResult.set_value(initError + " See logs/framegen.log for details.");
+        initResult.set_value(initError + " See logs/elmujafgen.log for details.");
         return;
     }
 
@@ -314,7 +314,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             win.sumGpu += QpcToMs(pp.gpuDoneQpc - pp.presentQpc);
             ++win.gpuSamples;
         }
-        // Задержку считаем по настоящим кадрам игры: на сколько позже, чем без FrameGen,
+        // Задержку считаем по настоящим кадрам игры: на сколько позже, чем без ElmujaFGen,
         // кадр появился на экране. При x2 сюда входит и половина интервала, на которую мы
         // придерживаем кадр ради промежуточного.
         if (pp.newFrame && pp.frame.captureQpc > 0) {

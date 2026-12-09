@@ -1,4 +1,4 @@
-// Простой лог в файл (logs/framegen.log) и в отладчик (OutputDebugString).
+// Простой лог в файл (logs/elmujafgen.log) и в отладчик (OutputDebugString).
 // Пример: Log::Info("Окно {}x{}", w, h);
 #pragma once
 

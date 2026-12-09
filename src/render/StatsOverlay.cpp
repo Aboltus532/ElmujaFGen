@@ -68,7 +68,7 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
                                        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
                                        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
         if (ImGui::Begin("##stats", nullptr, flags)) {
-            ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1.0f), "FrameGen · stage 2 (x2: blend)");
+            ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1.0f), "ElmujaFGen · stage 2 (x2: blend)");
             ImGui::Text("%s  %ux%u  capture %s", s.target.c_str(), s.width, s.height, s.capture.c_str());
             ImGui::Separator();
             if (s.dedupOn)
@@ -86,7 +86,7 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
             ImGui::Text("Added latency: %s%.1f ms", s.displayMeasured ? "" : "~", std::max(0.0, s.addedLatencyMs));
             ImGui::TextDisabled("  capture %.1f + wait %.1f + to screen %s%.1f", s.latCaptureMs, s.latWaitMs,
                                 s.displayMeasured ? "" : "~", s.latDisplayMs);
-            ImGui::Text("GPU (FrameGen): %.2f ms/frame  (panel %.2f)", s.gpuFrameMs, s.gpuUiMs);
+            ImGui::Text("GPU (ElmujaFGen): %.2f ms/frame  (panel %.2f)", s.gpuFrameMs, s.gpuUiMs);
             if (!s.clickThrough) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Overlay is not click-through");
             if (!s.warning.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", s.warning.c_str());
             ImGui::TextDisabled("Ctrl+Alt+G x2 · Ctrl+Alt+O hide · Ctrl+Alt+F stop");

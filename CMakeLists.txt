@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(FrameGen VERSION 0.2.2 LANGUAGES CXX)
+project(ElmujaFGen VERSION 0.2.3 LANGUAGES CXX)
 
 # --- Общие настройки компилятора ---
 set(CMAKE_CXX_STANDARD 20)
@@ -44,26 +44,26 @@ fg_shader(Blend.hlsl VSMain vs_5_0)
 fg_shader(Blend.hlsl PSMain ps_5_0)
 fg_shader(DuplicateCheck.hlsl CSMain cs_5_0)
 
-add_executable(FrameGen WIN32 ${FG_SOURCES} ${FG_SHADER_HEADERS} res/app.manifest)
-target_include_directories(FrameGen PRIVATE src ${CMAKE_BINARY_DIR}/generated)
+add_executable(ElmujaFGen WIN32 ${FG_SOURCES} ${FG_SHADER_HEADERS} res/app.manifest)
+target_include_directories(ElmujaFGen PRIVATE src ${CMAKE_BINARY_DIR}/generated)
 source_group("Shaders" FILES ${FG_SHADER_HEADERS})
 
-target_compile_definitions(FrameGen PRIVATE
+target_compile_definitions(ElmujaFGen PRIVATE
     UNICODE _UNICODE            # Win32 API в UTF-16 (W-версии функций)
     NOMINMAX                    # без макросов min/max из windows.h
     WIN32_LEAN_AND_MEAN
     FG_VERSION="${PROJECT_VERSION}")
 
-target_compile_options(FrameGen PRIVATE
+target_compile_options(ElmujaFGen PRIVATE
     /utf-8                      # исходники и строки в UTF-8 (русские комментарии и тексты)
     /W4 /permissive-
     /external:anglebrackets /external:W0   # не шумим предупреждениями из чужих заголовков
     /MP /Zi)
 
 # PDB и в Release — пригодится для профилировщиков (PIX, Nsight)
-target_link_options(FrameGen PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+target_link_options(ElmujaFGen PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 
-target_link_libraries(FrameGen PRIVATE
+target_link_libraries(ElmujaFGen PRIVATE
     imgui::imgui
     nlohmann_json::nlohmann_json
     d3d11 dxgi dwmapi
@@ -72,4 +72,4 @@ target_link_libraries(FrameGen PRIVATE
     shell32 user32)
 
 # Visual Studio: запускаемый проект по умолчанию
-set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT FrameGen)
+set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT ElmujaFGen)

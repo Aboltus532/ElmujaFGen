@@ -15,7 +15,7 @@ void Log::Init(const std::filesystem::path& file) {
     std::lock_guard lock(g_mutex);
     if (g_file) fclose(g_file);
     g_file = nullptr;
-    // _SH_DENYWR: другие программы могут читать лог, пока FrameGen работает
+    // _SH_DENYWR: другие программы могут читать лог, пока ElmujaFGen работает
     g_file = _wfsopen(file.c_str(), L"ab", _SH_DENYWR);
 }
 

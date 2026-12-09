@@ -11,7 +11,7 @@
 #include <future>
 #include <thread>
 
-inline constexpr wchar_t kTestSceneClass[] = L"FrameGenTestScene";
+inline constexpr wchar_t kTestSceneClass[] = L"ElmujaFGenTestScene";
 
 class TestScene {
 public:

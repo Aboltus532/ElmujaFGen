@@ -8,7 +8,7 @@
 #endif
 
 namespace {
-constexpr wchar_t kOverlayClass[] = L"FrameGenOverlay";
+constexpr wchar_t kOverlayClass[] = L"ElmujaFGenOverlay";
 
 void RegisterOverlayClass() {
     static bool registered = false;
@@ -59,7 +59,7 @@ bool Overlay::CreateWindowAndSwapChain(GpuDevice& gpu, const OverlayOptions& opt
     DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     if (layered) exStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
 
-    hwnd_ = CreateWindowExW(exStyle, kOverlayClass, L"FrameGen Overlay", WS_POPUP, r.left, r.top, int(width_),
+    hwnd_ = CreateWindowExW(exStyle, kOverlayClass, L"ElmujaFGen Overlay", WS_POPUP, r.left, r.top, int(width_),
                             int(height_), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!hwnd_) {
         Log::Error("Overlay: CreateWindowEx: error {}", GetLastError());

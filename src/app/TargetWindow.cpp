@@ -24,8 +24,8 @@ bool QueryTarget(HWND hwnd, TargetInfo& out, std::wstring* whyNot) {
     GetClassNameW(hwnd, cls, 256);
     if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"Shell_TrayWnd") == 0)
         return fail(L"This is the desktop or the taskbar. Switch to the game window first.");
-    if (wcsncmp(cls, L"FrameGen", 8) == 0 && wcscmp(cls, kTestSceneClass) != 0)
-        return fail(L"This is a FrameGen window.");
+    if (wcsncmp(cls, L"ElmujaFGen", 10) == 0 && wcscmp(cls, kTestSceneClass) != 0)
+        return fail(L"This is an ElmujaFGen window.");
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return fail(L"The window is hidden or minimized.");
 
     // Клиентская область в экранных координатах (физические пиксели — у нас Per-Monitor V2)

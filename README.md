@@ -1,8 +1,8 @@
-# FrameGen
+# ElmujaFGen
 
 **English** · [Русский](README.ru.md)
 
-A frame generation overlay for Windows games, in the spirit of Lossless Scaling: FrameGen captures
+A frame generation overlay for Windows games, in the spirit of Lossless Scaling: ElmujaFGen captures
 the game window and shows it — with generated in-between frames — in its own window on top of the game.
 
 **Nothing is injected into the game process**: no DLLs, no hooks, no memory reading, no file changes.
@@ -20,7 +20,7 @@ Capture uses standard Windows APIs (DXGI Desktop Duplication or Windows Graphics
 | 5 | Pacing, VRR / G-Sync, x2 / x3 | planned |
 | 6 | Settings UI, profiles, profiling and optimization | planned |
 
-> **Disclaimer.** FrameGen does not touch the game process, but it is unsigned test software:
+> **Disclaimer.** ElmujaFGen does not touch the game process, but it is unsigned test software:
 > use it at your own risk. No guarantee is given about how any anti-cheat treats it.
 
 ## Requirements
@@ -31,8 +31,8 @@ Capture uses standard Windows APIs (DXGI Desktop Duplication or Windows Graphics
 
 ## Usage
 
-1. Download `FrameGen-<version>.zip` from [Releases](../../releases), unpack it to a normal folder
-   (e.g. `C:\FrameGen`) and run `FrameGen.exe`. The exe is not signed, so Windows SmartScreen may warn
+1. Download `ElmujaFGen-<version>.zip` from [Releases](../../releases), unpack it to a normal folder
+   (e.g. `C:\ElmujaFGen`) and run `ElmujaFGen.exe`. The exe is not signed, so Windows SmartScreen may warn
    you: *More info → Run anyway*.
 2. A tray icon appears. Switch to the game and press **Ctrl+Alt+F** — the overlay covers the game window.
 
@@ -50,16 +50,16 @@ logs in the `logs` folder.
 
 - **Game** — new game frames per second received from capture (duplicates are filtered out; how many —
   in parentheses).
-- **Output** — frames per second FrameGen shows. With x2 ≈ 2 × Game; in 1:1 mode ≈ Game.
+- **Output** — frames per second ElmujaFGen shows. With x2 ≈ 2 × Game; in 1:1 mode ≈ Game.
 - **Generation x2** — generated frames per second, or why generation is paused. x2 needs room for an extra
   frame between two game frames: the game must not be faster than ~1/1.8 of the refresh rate
   (**up to ~41 FPS at 75 Hz**, ~33 at 60 Hz, ~80 at 144 Hz). Faster games are shown 1:1 for now.
-- **Added latency** — how much later a real game frame reaches the screen than it would without FrameGen:
+- **Added latency** — how much later a real game frame reaches the screen than it would without ElmujaFGen:
   `capture` (DWM → our thread) + `wait` (our thread → Present) + `to screen` (Present → display).
   In 1:1 mode about one refresh period (~13 ms at 75 Hz). With x2, **half the game frame interval** is added
   on top: the generated frame is shown first, so the real one is held back (game at 30 FPS → +16.7 ms).
   Every "between two frames" generator works this way. A `~` means the `to screen` part is estimated.
-- **GPU (FrameGen)** — GPU time spent on our frame (copy or blend) and on the panel.
+- **GPU (ElmujaFGen)** — GPU time spent on our frame (copy or blend) and on the panel.
 
 Tips to reduce the game's own latency: enable NVIDIA Reflex in the game if available (or set Low Latency
 Mode = Ultra in the NVIDIA Control Panel), turn off in-game VSync (in borderless mode there is no tearing
@@ -67,15 +67,15 @@ anyway), and cap the game's FPS a bit below what your GPU sustains.
 
 ## Self-test (no game needed)
 
-Opens a test scene, captures it and writes the result to `logs\framegen.log` (`SELF-TEST RESULT` lines).
+Opens a test scene, captures it and writes the result to `logs\elmujafgen.log` (`SELF-TEST RESULT` lines).
 **The monitor must be on**; don't touch the mouse or windows during the test — it captures the whole screen.
 The scene runs as a separate process (`--scene-only`, log in `logs\testscene.log`), just like a real game.
 
 ```powershell
-.\FrameGen.exe --selftest 8 --capture dda
+.\ElmujaFGen.exe --selftest 8 --capture dda
 ```
 ```powershell
-.\FrameGen.exe --selftest 8 --capture wgc --mode x2 --test-fps 30
+.\ElmujaFGen.exe --selftest 8 --capture wgc --mode x2 --test-fps 30
 ```
 
 The release zip also contains `selftest.cmd`, which runs both checks and opens the log.
@@ -88,7 +88,7 @@ The release zip also contains `selftest.cmd`, which runs both checks and opens t
 | `--test-gpu-load N` | synthetic GPU load in the test scene (N × 64 MB copies per frame) |
 | `--diag-dump` | save one generated frame and both neighbours to `logs\dump_*.png` |
 | `--diag-gpu` | measure when the GPU actually finished our work (`gpu_done_ms` in the CSV) |
-| `--gpu-priority off` | don't raise FrameGen's GPU scheduling priority (for comparison) |
+| `--gpu-priority off` | don't raise ElmujaFGen's GPU scheduling priority (for comparison) |
 | `--diag-no-exclude` | don't hide the overlay from DDA capture (diagnostics: shows the "mirror") |
 
 ## Building from source
@@ -120,13 +120,13 @@ cmake --preset vs2022
 cmake --build --preset release
 ```
 
-The result is a single `build\Release\FrameGen.exe` (static CRT, no DLLs next to it). Shaders
+The result is a single `build\Release\ElmujaFGen.exe` (static CRT, no DLLs next to it). Shaders
 (`shaders\*.hlsl`) are compiled by `fxc` at build time into headers. Keep the project on a short path
-(e.g. `C:\dev\FrameGen`): MSBuild fails with `FTK1011` on paths longer than 260 characters.
+(e.g. `C:\dev\ElmujaFGen`): MSBuild fails with `FTK1011` on paths longer than 260 characters.
 
 ## Logs and benchmark
 
-- `logs\framegen.log` — events, errors, and a `summary` line every 10 s (FPS, latency, GPU time).
+- `logs\elmujafgen.log` — events, errors, and a `summary` line every 10 s (FPS, latency, GPU time).
 - `logs\capture_*.csv` — one row per presented frame: `present_id`, `present_ms`, `kind`
   (`real` / `gen` / `repeat`), `t`, `frame_id`, `new_frame`, `capture_ms`, `arrival_ms`, `display_ms`,
   `added_latency_ms`, `gpu_done_ms`. Times are in ms from the session start.
@@ -142,9 +142,9 @@ The result is a single `build\Release\FrameGen.exe` (static CRT, no DLLs next to
   real frames alternate as 1-1-1-2 refreshes. VRR / G-Sync is stage 5.
 - **Busy GPU.** When the game keeps the GPU at 100%, our tiny GPU work has to wait for the game's work
   (~2.6 ms in Cyberpunk 2077 with ray tracing instead of ~0.1 ms), and some frames reach the screen one
-  refresh later. FrameGen raises its own GPU scheduling priority to reduce this.
+  refresh later. ElmujaFGen raises its own GPU scheduling priority to reduce this.
 - **The overlay disables the game's independent flip**, so Windows composes the game's image — up to one
-  extra refresh of latency that FrameGen cannot measure.
+  extra refresh of latency that ElmujaFGen cannot measure.
 - **DDA sees everything on top of the game** (notifications, other windows) — consider Focus Assist.
 
 ## Project layout

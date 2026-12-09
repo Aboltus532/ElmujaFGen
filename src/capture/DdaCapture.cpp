@@ -99,7 +99,7 @@ bool DdaCapture::ChangesTouchGameArea(const DXGI_OUTDUPL_FRAME_INFO& info) {
 }
 
 void DdaCapture::ThreadMain() {
-    SetThreadDescription(GetCurrentThread(), L"FrameGen: DDA capture");
+    SetThreadDescription(GetCurrentThread(), L"ElmujaFGen: DDA capture");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
     // Диагностика первых секунд: сколько кадров, таймаутов и как долго ждали

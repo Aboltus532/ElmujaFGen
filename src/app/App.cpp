@@ -11,7 +11,7 @@
 
 namespace {
 
-constexpr wchar_t kMainClass[] = L"FrameGenMain";
+constexpr wchar_t kMainClass[] = L"ElmujaFGenMain";
 constexpr UINT kTrayMessage = WM_APP + 1;
 
 // Идентификаторы хоткеев, таймеров и пунктов меню
@@ -89,7 +89,7 @@ int RunTestSceneProcess(const CommandLine& cmd) {
     const std::filesystem::path logDir = ExeDirectory() / L"logs";
     std::error_code ec;
     std::filesystem::create_directories(logDir, ec);
-    Log::Init(logDir / L"testscene.log");  // свой файл: framegen.log занят основным процессом
+    Log::Init(logDir / L"testscene.log");  // свой файл: elmujafgen.log занят основным процессом
     TestScene scene;
     int code = 2;
     if (scene.Start(cmd.testFps, 960, 540, cmd.testGpuLoad)) {
@@ -113,8 +113,8 @@ int App::Run(const CommandLine& cmd) {
     settingsFile_ = exeDir_ / L"settings.json";
     std::error_code ec;
     std::filesystem::create_directories(logDir_, ec);
-    Log::Init(logDir_ / L"framegen.log");
-    Log::Info("==== FrameGen {} (stage 2) started ====", FG_VERSION);
+    Log::Init(logDir_ / L"elmujafgen.log");
+    Log::Info("==== ElmujaFGen {} (stage 2) started ====", FG_VERSION);
 
     settings_.Load(settingsFile_);
     if (cmd.capture) settings_.capture = *cmd.capture;
@@ -128,7 +128,7 @@ int App::Run(const CommandLine& cmd) {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = kMainClass;
     RegisterClassExW(&wc);
-    hwnd_ = CreateWindowExW(0, kMainClass, L"FrameGen", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr,
+    hwnd_ = CreateWindowExW(0, kMainClass, L"ElmujaFGen", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr,
                             GetModuleHandleW(nullptr), this);
     if (!hwnd_) {
         Log::Error("Failed to create the main window: {}", GetLastError());
@@ -145,7 +145,7 @@ int App::Run(const CommandLine& cmd) {
         Log::Warn("Hotkeys taken by another program: Ctrl+Alt+F {}, Ctrl+Alt+O {}, Ctrl+Alt+G {}",
                   hkToggle ? "ok" : "taken", hkStats ? "ok" : "taken", hkGen ? "ok" : "taken");
         if (!selfTest_)
-            Notify(L"FrameGen", L"Could not register Ctrl+Alt+F, Ctrl+Alt+O or Ctrl+Alt+G (already used by another program).");
+            Notify(L"ElmujaFGen", L"Could not register Ctrl+Alt+F, Ctrl+Alt+O or Ctrl+Alt+G (already used by another program).");
     }
 
     SetTimer(hwnd_, kTimerTrack, 250, nullptr);
@@ -154,7 +154,7 @@ int App::Run(const CommandLine& cmd) {
         BeginSelfTest();
     } else {
         if (cmd.testScene) testScene_.Start(cmd.testFps, 1280, 720, cmd.testGpuLoad);
-        Notify(L"FrameGen is running", L"Switch to the game window and press Ctrl+Alt+F. Right-click the tray icon for the menu.");
+        Notify(L"ElmujaFGen is running", L"Switch to the game window and press Ctrl+Alt+F. Right-click the tray icon for the menu.");
     }
 
     MSG msg;
@@ -170,7 +170,7 @@ int App::Run(const CommandLine& cmd) {
     UnregisterHotKey(hwnd_, kHotkeyStats);
     UnregisterHotKey(hwnd_, kHotkeyGen);
     RemoveTrayIcon();
-    Log::Info("==== FrameGen exited (code {}) ====", exitCode_);
+    Log::Info("==== ElmujaFGen exited (code {}) ====", exitCode_);
     Log::Shutdown();
     return exitCode_;
 }
@@ -271,7 +271,7 @@ bool App::StartSession(HWND hwnd) {
     auto session = std::make_unique<Session>();
     std::string error;
     if (!session->Start(cfg, &error)) {
-        Notify(L"FrameGen: failed to start", FromUtf8(error));
+        Notify(L"ElmujaFGen: failed to start", FromUtf8(error));
         return false;
     }
     session_ = std::move(session);
@@ -285,7 +285,7 @@ void App::StopSession(const wchar_t* reason) {
     session_.reset();  // деструктор останавливает и дожидается рендер-потока
     if (reason) {
         Log::Info("Session stopped: {}", ToUtf8(reason));
-        Notify(L"FrameGen stopped", reason);
+        Notify(L"ElmujaFGen stopped", reason);
     }
     UpdateTrayTip();
 }
@@ -301,7 +301,7 @@ void App::RestartSession() {
 void App::TrackTarget() {
     if (!session_) return;
     if (!session_->IsRunning()) {
-        StopSession(L"The session stopped because of an error (see logs/framegen.log).");
+        StopSession(L"The session stopped because of an error (see logs/elmujafgen.log).");
         return;
     }
     if (!IsWindow(target_.hwnd)) {
@@ -336,7 +336,7 @@ void App::AddTrayIcon() {
     nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid_.uCallbackMessage = kTrayMessage;
     nid_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(nid_.szTip, L"FrameGen — press Ctrl+Alt+F in the game window");
+    wcscpy_s(nid_.szTip, L"ElmujaFGen — press Ctrl+Alt+F in the game window");
     Shell_NotifyIconW(NIM_ADD, &nid_);
     UpdateTrayTip();
 }
@@ -346,8 +346,8 @@ void App::RemoveTrayIcon() {
 }
 
 void App::UpdateTrayTip() {
-    std::wstring tip = session_ ? L"FrameGen: " + target_.exeName + L" (" + FromUtf8(CaptureMethodName(settings_.capture)) + L")"
-                                : L"FrameGen — press Ctrl+Alt+F in the game window";
+    std::wstring tip = session_ ? L"ElmujaFGen: " + target_.exeName + L" (" + FromUtf8(CaptureMethodName(settings_.capture)) + L")"
+                                : L"ElmujaFGen — press Ctrl+Alt+F in the game window";
     nid_.uFlags = NIF_TIP;
     wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
