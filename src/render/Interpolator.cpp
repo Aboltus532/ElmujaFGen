@@ -89,7 +89,7 @@ void Interpolator::DrawFullscreen(ID3D11DeviceContext* ctx, ID3D11PixelShader* p
     ctx->Draw(3, 0);
 
     // Отвязываем входы: кадры — общие текстуры с устройством захвата, поток — UAV в compute-проходах
-    ID3D11ShaderResourceView* nullSrv[6] = {};
+    ID3D11ShaderResourceView* nullSrv[8] = {};
     ctx->PSSetShaderResources(0, srvCount, nullSrv);
 }
 
@@ -102,7 +102,8 @@ void Interpolator::Blend(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* a, 
 
 void Interpolator::Interpolate(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* a, ID3D11ShaderResourceView* b,
                                ID3D11ShaderResourceView* flowAB, ID3D11ShaderResourceView* flowBA,
-                               ID3D11ShaderResourceView* lumaA, ID3D11ShaderResourceView* lumaB, UINT gridW,
+                               ID3D11ShaderResourceView* lumaA, ID3D11ShaderResourceView* lumaB,
+                               ID3D11ShaderResourceView* cutState, ID3D11ShaderResourceView* hudMask, UINT gridW,
                                UINT gridH, float t, ID3D11RenderTargetView* rtv, UINT width, UINT height) {
     InterpParams p{};
     p.t = t;
@@ -114,6 +115,6 @@ void Interpolator::Interpolate(ID3D11DeviceContext* ctx, ID3D11ShaderResourceVie
     p.gridW = float(gridW);
     p.gridH = float(gridH);
     Upload(ctx, interpParams_.Get(), p);
-    ID3D11ShaderResourceView* srvs[6] = {a, b, flowAB, flowBA, lumaA, lumaB};
-    DrawFullscreen(ctx, interpPs_.Get(), interpParams_.Get(), 6, srvs, rtv, width, height);
+    ID3D11ShaderResourceView* srvs[8] = {a, b, flowAB, flowBA, lumaA, lumaB, cutState, hudMask};
+    DrawFullscreen(ctx, interpPs_.Get(), interpParams_.Get(), 8, srvs, rtv, width, height);
 }

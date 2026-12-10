@@ -19,10 +19,12 @@ public:
                ID3D11RenderTargetView* rtv, UINT width, UINT height);
 
     // То же по оптическому потоку: flowAB — поток A→B, flowBA — B→A (сетка блоков 8×8 gridW × gridH),
-    // lumaA / lumaB — яркость кадров (для выбора вектора в каждой точке)
+    // lumaA / lumaB — яркость кадров (для выбора вектора в каждой точке), cutState — флаг смены сцены
+    // (OpticalFlow::CutState): при смене сцены выводится кадр A; hudMask — маска HUD (OpticalFlow::HudMask)
     void Interpolate(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* a, ID3D11ShaderResourceView* b,
                      ID3D11ShaderResourceView* flowAB, ID3D11ShaderResourceView* flowBA,
-                     ID3D11ShaderResourceView* lumaA, ID3D11ShaderResourceView* lumaB, UINT gridW, UINT gridH,
+                     ID3D11ShaderResourceView* lumaA, ID3D11ShaderResourceView* lumaB,
+                     ID3D11ShaderResourceView* cutState, ID3D11ShaderResourceView* hudMask, UINT gridW, UINT gridH,
                      float t, ID3D11RenderTargetView* rtv, UINT width, UINT height);
 
 private:

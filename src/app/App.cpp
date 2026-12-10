@@ -140,7 +140,7 @@ int App::Run(const CommandLine& cmd) {
     std::error_code ec;
     std::filesystem::create_directories(logDir_, ec);
     Log::Init(logDir_ / L"elmujafgen.log");
-    Log::Info("==== ElmujaFGen {} (stage 3) started ====", FG_VERSION);
+    Log::Info("==== ElmujaFGen {} (stage 4) started ====", FG_VERSION);
 
     settings_.Load(settingsFile_);
     if (cmd.capture) settings_.capture = *cmd.capture;
@@ -519,9 +519,9 @@ void App::FinishSelfTest() {
               s.clickThrough ? "yes" : "no", mirror == 1 ? "YES — ERROR" : mirror == 0 ? "no" : "not checked",
               s.skippedUpdates);
     Log::Info("SELF-TEST RESULT: generation {} | generated {:.1f}/s | duplicates dropped {:.1f}/s | "
-              "GPU per generated frame {:.3f} ms, all frames {:.3f} ms, panel {:.3f} ms{}",
+              "GPU per generated frame {:.3f} ms, all frames {:.3f} ms, panel {:.3f} ms | scene cuts {}{}",
               s.genMode >= 2 ? "x2 (" + s.method + ")" : std::string("off"), s.generatedFps, s.duplicatesPerSec,
-              s.gpuGenMs, s.gpuFrameMs, s.gpuUiMs,
+              s.gpuGenMs, s.gpuFrameMs, s.gpuUiMs, s.sceneCuts,
               s.genNote.empty() ? "" : " | " + s.genNote);
 
     // Критерии: захват успевает за сценой; в режиме 1:1 каждый новый кадр выведен (вывод ≈ захват);

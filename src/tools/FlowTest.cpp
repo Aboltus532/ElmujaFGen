@@ -11,6 +11,7 @@
 
 #include <d3d11_1.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -106,12 +107,29 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
         flow.Compute(ctx, 0, 1, 0);
         profiler.Stamp(1);
         flow.Compute(ctx, 1, 0, 1);
+        flow.DetectSceneCut(ctx);
         profiler.Stamp(2);
         interp.Interpolate(ctx, frameA.srv.Get(), frameB.srv.Get(), flow.Flow(0), flow.Flow(1), flow.Luma(0),
-                           flow.Luma(1), flow.GridWidth(), flow.GridHeight(), 0.5f, gen.rtv.Get(), w, h);
+                           flow.Luma(1), flow.CutState(), flow.HudMask(), flow.GridWidth(), flow.GridHeight(), 0.5f,
+                           gen.rtv.Get(), w, h);
         profiler.Stamp(3);
         profiler.End();
     };
+    // История для маски HUD: как в живой сессии, маска копится по предыдущим кадрам игры.
+    // Прогоняем kHistory пар перед моментом t0 с тем же шагом dt, последняя пара — (t0, t0+dt).
+    auto buildHistory = [&](double t0, double dt, int variantB) {
+        constexpr int kHistory = 10;
+        flow.ResetHudMask(ctx);
+        for (int k = kHistory; k >= 1; --k) {
+            DrawTestScene(ctx1.Get(), frameA.rtv.Get(), width, height, t0 - k * dt);
+            DrawTestScene(ctx1.Get(), frameB.rtv.Get(), width, height, t0 - (k - 1) * dt);
+            flow.UpdateHudMask(ctx, frameA.srv.Get(), frameB.srv.Get());
+        }
+        DrawTestScene(ctx1.Get(), frameA.rtv.Get(), width, height, t0);
+        DrawTestScene(ctx1.Get(), frameB.rtv.Get(), width, height, t0 + dt, variantB);
+        flow.UpdateHudMask(ctx, frameA.srv.Get(), frameB.srv.Get());
+    };
+
     auto waitProfile = [&](GpuProfiler::Result* r) {
         ctx->Flush();
         for (int i = 0; i < 2000; ++i) {
@@ -139,12 +157,15 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
 
     double sumGen = 0, sumBlend = 0, sumRepeat = 0;               // PSNR по движущимся пикселям
     double sumGenAll = 0, sumBlendAll = 0;                        // по всему кадру
+    double sumStatic = 0;                                         // по неподвижным пикселям
+    double sumHud = 0;                                            // в прямоугольниках HUD тестовой сцены
+    int falseCuts = 0;                                            // смена сцены там, где её нет
+    float maxBad = 0, maxErr = 0;                                 // наибольшие доля «плохих» блоков и ср. ошибка
     double sumStage[4] = {}, sumTotal = 0;
     int timed = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const Case& c = cases[i];
-        DrawTestScene(ctx1.Get(), frameA.rtv.Get(), width, height, c.t0);
-        DrawTestScene(ctx1.Get(), frameB.rtv.Get(), width, height, c.t0 + c.dt);
+        buildHistory(c.t0, c.dt, 0);
         DrawTestScene(ctx1.Get(), truth.rtv.Get(), width, height, c.t0 + c.dt / 2);
         generate(i);
         interp.Blend(ctx, frameA.srv.Get(), frameB.srv.Get(), 0.5f, blend.rtv.Get(), w, h);
@@ -155,27 +176,48 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
             sumTotal += r.totalMs;
             ++timed;
         }
+        float bad = 0, meanErr = 0;
+        if (flow.ReadLastCut(ctx, &bad, &meanErr)) ++falseCuts;
+        maxBad = std::max(maxBad, bad);
+        maxErr = std::max(maxErr, meanErr);
 
         const auto a = Read(device, ctx, frameA.tex.Get(), w, h);
         const auto b = Read(device, ctx, frameB.tex.Get(), w, h);
         const auto m = Read(device, ctx, truth.tex.Get(), w, h);
         const auto g = Read(device, ctx, gen.tex.Get(), w, h);
         const auto l = Read(device, ctx, blend.tex.Get(), w, h);
-        // Движущиеся пиксели: отличаются между A, B или эталоном — там и видна разница методов
-        std::vector<uint8_t> motion(size_t(w) * h);
-        for (size_t p = 0; p < motion.size(); ++p)
+        // Движущиеся пиксели: отличаются между A, B или эталоном — там и видна разница методов.
+        // Остальные — неподвижные (HUD, рамки): их промежуточный кадр не должен трогать вовсе.
+        std::vector<uint8_t> motion(size_t(w) * h), still(size_t(w) * h), hud(size_t(w) * h);
+        for (size_t p = 0; p < motion.size(); ++p) {
             motion[p] = memcmp(&a[p * 4], &b[p * 4], 3) != 0 || memcmp(&a[p * 4], &m[p * 4], 3) != 0;
+            still[p] = !motion[p];
+        }
+        // HUD тестовой сцены (см. DrawTestScene): «мини-карта» поверх бегущей шахматки и «строки текста»
+        // поверх плывущего фона — с запасом 8 пикселей: ошибки HUD видны как раз на его краях
+        auto markHud = [&](int l, int t, int r, int bt) {
+            for (int y = std::max(t - 8, 0); y < std::min(bt + 8, height); ++y)
+                for (int x = std::max(l - 8, 0); x < std::min(r + 8, width); ++x) hud[size_t(y) * w + x] = 1;
+        };
+        markHud(20, height - 180, 180, height - 20);
+        markHud(width - 220, 20, width - 20, 60);
+        markHud(width / 2 - 14, height / 3 - 14, width / 2 + 14, height / 3 + 14);  // прицел
 
         const double pg = Psnr(g, m, motion), pl = Psnr(l, m, motion), pr = Psnr(a, m, motion);
         const double pgAll = Psnr(g, m, {}), plAll = Psnr(l, m, {});
+        const double pStill = Psnr(g, m, still);
+        const double pHud = Psnr(g, m, hud);
+        sumStatic += pStill;
+        sumHud += pHud;
         sumGen += pg;
         sumBlend += pl;
         sumRepeat += pr;
         sumGenAll += pgAll;
         sumBlendAll += plAll;
         Log::Info("case {:2}: t0 {:.2f} s, game {:.0f} FPS | PSNR moving pixels: flow {:.2f} dB, blend {:.2f}, "
-                  "repeat {:.2f} | whole frame: flow {:.2f}, blend {:.2f}",
-                  i, c.t0, 1.0 / c.dt, pg, pl, pr, pgAll, plAll);
+                  "repeat {:.2f} | whole frame: flow {:.2f}, blend {:.2f} | static pixels: flow {:.2f} | HUD: flow "
+                  "{:.2f} | bad blocks {:.1f}%, mean block error {:.3f}",
+                  i, c.t0, 1.0 / c.dt, pg, pl, pr, pgAll, plAll, pStill, pHud, bad * 100.0f, meanErr);
 
         if (i == 0) {
             SaveTexturePng(device, ctx, frameA.tex.Get(), logDir / "flowtest_1_a.png");
@@ -186,8 +228,29 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
         }
     }
 
+    // Смены сцены: B — «другая локация». Ожидаем, что это распознано и промежуточный кадр — ровно A
+    int cutsDetected = 0, cutsExact = 0;
+    const int cutCases = 4;
+    for (int i = 0; i < cutCases; ++i) {
+        const double t0 = 0.9 + i * 1.1;
+        buildHistory(t0, 1.0 / 30.0, 1);
+        generate(100 + i);
+        GpuProfiler::Result r;
+        waitProfile(&r);
+        float bad = 0, meanErr = 0;
+        const bool cut = flow.ReadLastCut(ctx, &bad, &meanErr);
+        const auto a = Read(device, ctx, frameA.tex.Get(), w, h);
+        const auto g = Read(device, ctx, gen.tex.Get(), w, h);
+        const bool exact = Psnr(g, a, {}) >= 99.0;
+        cutsDetected += cut;
+        cutsExact += exact;
+        Log::Info("scene cut {}: detected {}, bad blocks {:.1f}%, mean block error {:.3f}, generated frame = frame A: {}",
+                  i, cut ? "yes" : "NO", bad * 100.0f, meanErr, exact ? "yes" : "no");
+        if (i == 0) SaveTexturePng(device, ctx, gen.tex.Get(), logDir / "flowtest_6_cut.png");
+    }
+
     const double n = double(cases.size());
-    const double gen_ = sumGen / n, blend_ = sumBlend / n;
+    const double gen_ = sumGen / n, blend_ = sumBlend / n, still_ = sumStatic / n, hud_ = sumHud / n;
     Log::Info("FLOW TEST RESULT: PSNR moving pixels: flow {:.2f} dB, blend {:.2f} dB, repeat {:.2f} dB | "
               "whole frame: flow {:.2f} dB, blend {:.2f} dB",
               gen_, blend_, sumRepeat / n, sumGenAll / n, sumBlendAll / n);
@@ -196,7 +259,19 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
                   "flow B→A {:.3f} + interpolation {:.3f} ({}x{}, {} levels)",
                   sumTotal / timed, sumStage[0] / timed, sumStage[1] / timed, sumStage[2] / timed,
                   sumStage[3] / timed, w, h, flow.Levels());
-    const bool ok = gen_ > blend_ + 3.0;
-    Log::Info("FLOW TEST RESULT: {}", ok ? "OK" : "FLOW IS NOT CLEARLY BETTER THAN BLEND");
+    Log::Info("FLOW TEST RESULT: static pixels: flow {:.2f} dB, HUD areas: flow {:.2f} dB (99 = untouched)", still_,
+              hud_);
+    Log::Info("FLOW TEST RESULT: scene cuts detected {} of {} (generated frame = A in {}), false detections {} of {} "
+              "(max in normal cases: bad blocks {:.1f}%, mean block error {:.3f})",
+              cutsDetected, cutCases, cutsExact, falseCuts, cases.size(), maxBad * 100.0f, maxErr);
+    const bool flowOk = gen_ > blend_ + 3.0;
+    // HUD: зоны HUD тестовой сцены (с запасом 8 пикселей). До маски HUD (этап 3) здесь было 33.3 дБ.
+    // «Неподвижные пиксели» в целом — только для сведения: туда попадают и однотонные куски движущегося
+    // фона, совпавшие в двух кадрах случайно.
+    const bool hudOk = hud_ >= 35.0;
+    const bool cutsOk = cutsDetected == cutCases && cutsExact == cutCases && falseCuts == 0;
+    const bool ok = flowOk && hudOk && cutsOk;
+    Log::Info("FLOW TEST RESULT: {}{}{}{}", ok ? "OK" : "PROBLEMS:", flowOk ? "" : " flow not clearly better than blend;",
+              hudOk ? "" : " HUD areas are changed;", cutsOk ? "" : " scene cut detection is wrong;");
     return ok ? 0 : 1;
 }

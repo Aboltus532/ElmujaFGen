@@ -68,7 +68,7 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
                                        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
                                        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
         if (ImGui::Begin("##stats", nullptr, flags)) {
-            ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1.0f), "ElmujaFGen · stage 3 (x2: %s)", s.method.c_str());
+            ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1.0f), "ElmujaFGen · stage 4 (x2: %s)", s.method.c_str());
             ImGui::Text("%s  %ux%u  capture %s", s.target.c_str(), s.width, s.height, s.capture.c_str());
             ImGui::Separator();
             if (s.dedupOn)
@@ -82,6 +82,8 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
                 ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Generation x2: %s", s.genNote.c_str());
             else
                 ImGui::TextColored(ImVec4(0.5f, 1, 0.5f, 1), "Generation x2: +%.1f frames/s", s.generatedFps);
+            if (s.genMode >= 2 && s.method == "optical flow")
+                ImGui::TextDisabled("  scene cuts: %llu (frame repeated instead of interpolated)", s.sceneCuts);
             // Не меньше нуля: у WGC метка кадра указывает в будущее, и сумма бывает чуть отрицательной
             ImGui::Text("Added latency: %s%.1f ms", s.displayMeasured ? "" : "~", std::max(0.0, s.addedLatencyMs));
             ImGui::TextDisabled("  capture %.1f + wait %.1f + to screen %s%.1f", s.latCaptureMs, s.latWaitMs,

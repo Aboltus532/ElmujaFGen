@@ -14,6 +14,8 @@ Texture2D<float4> FlowAB : register(t2);  // поток A→B по блокам 
 Texture2D<float4> FlowBA : register(t3);  // поток B→A
 Texture2D<float> LumaA : register(t4);    // яркость A и B (уровень 0 пирамиды) — для сравнения кандидатов
 Texture2D<float> LumaB : register(t5);
+ByteAddressBuffer CutState : register(t6);  // SceneCut.hlsl: [4] — смена сцены в этой паре кадров
+Texture2D<uint> HudCount : register(t7);    // HudMask.hlsl: сколько пар кадров подряд пиксель не менялся
 SamplerState Linear : register(s0);       // билинейный, с прижатием к краю
 
 cbuffer Params : register(b0) {
@@ -40,16 +42,44 @@ float Cost(float2 p, float2 v) {
 // движущихся объектов) пробовалась и ухудшила результат: поток — по блокам 8×8, и на границе блок
 // содержит и объект, и фон, поэтому проверка там ненадёжна (стенд: 22.3 дБ против 24.2).
 // Вернёмся к ней, когда поток будет уточняться до отдельных пикселей.
+// Сколько пар кадров подряд пиксель должен не меняться, чтобы считаться HUD. Однотонная плитка
+// фона на стенде (24 пикселя, едет 8 пикселей за кадр) неизменна не дольше 2–3 пар.
+static const uint kHudFrames = 6;
+
+bool IsHud(float2 q) {
+    return HudCount.Load(int3(q, 0)) >= kHudFrames;  // за краем кадра Load вернёт 0 — «не HUD»
+}
+
+// Несовпадение, ниже которого лучше уже не найти (сумма по 5 точкам ≈ 0.4 шага 8-битной яркости):
+// остальных кандидатов можно не проверять — в однотонных и неподвижных областях это большинство пикселей
+static const float kGoodEnough = 0.002;
+
 void Try(float2 p, float2 v, inout float2 best, inout float bestCost) {
-    const float c = Cost(p, v);
+    [branch] if (bestCost <= kGoodEnough) return;
+    float c = Cost(p, v);
+    if (c >= bestCost) return;
+    // Кандидат, который берёт цвет из точки HUD в A или B, «тащит» интерфейс на движущийся фон
+    // (вокруг прицела появляются его обрывки) — штрафуем. Проверяем, только если он побеждает.
+    if (IsHud(p - T * v) || IsHud(p + (1 - T) * v)) c += 1.0;
     if (c < bestCost) {
         bestCost = c;
         best = v;
     }
 }
 
+
 float4 PSMain(float4 pos : SV_Position) : SV_Target {
     const float2 p = pos.xy;  // центр пикселя (x + 0.5, y + 0.5)
+    const int3 pi = int3(p, 0);
+
+    // Смена сцены: интерполировать не между чем — повторяем кадр A
+    if (CutState.Load(4) != 0) return FrameA.Load(pi);
+
+    // HUD (маска по истории, HudMask.hlsl): пиксель не менялся kHudFrames пар кадров подряд — выводим
+    // его на месте. Иначе на однотонном фоне гипотеза «здесь фон, сдвинутый на вектор фона» совпадает
+    // так же идеально, как «здесь неподвижный прицел», и прицел распадается (стенд: HUD 33 дБ).
+    if (IsHud(p)) return lerp(FrameA.Load(pi), FrameB.Load(pi), T);
+
     float2 best = 0;
     float bestCost = 1e9;
 

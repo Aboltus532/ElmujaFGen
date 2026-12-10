@@ -23,6 +23,7 @@ struct StatsSnapshot {
     double gpuFrameMs = 0;        // GPU: наша работа над кадром, в среднем по всем выведенным
     double gpuGenMs = 0;          // GPU: на один промежуточный кадр (пирамида + поток + интерполяция)
     std::string method;           // чем строится промежуточный кадр: optical flow / blend
+    unsigned long long sceneCuts = 0;  // смен сцены с начала сессии (вместо промежуточного — повтор кадра)
     double gpuUiMs = 0;           // GPU: панель статистики
 
     // Задержка, которую добавляет ElmujaFGen: когда кадр появился у нас на экране

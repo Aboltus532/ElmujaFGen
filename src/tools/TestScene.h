@@ -18,8 +18,8 @@ struct ID3D11RenderTargetView;
 
 // Кадр тестовой сцены на момент t секунд (положение всего зависит только от времени).
 // Рисует и окно сцены, и стенд качества интерполяции (--flow-test): там по нему строится эталонный
-// промежуточный кадр.
-void DrawTestScene(ID3D11DeviceContext1* ctx, ID3D11RenderTargetView* rtv, int w, int h, double t);
+// промежуточный кадр. variant ≠ 0 — «другая локация» (другие цвета и узор фона): для проверки смены сцены.
+void DrawTestScene(ID3D11DeviceContext1* ctx, ID3D11RenderTargetView* rtv, int w, int h, double t, int variant = 0);
 
 class TestScene {
 public:

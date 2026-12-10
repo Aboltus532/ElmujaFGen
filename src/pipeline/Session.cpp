@@ -417,6 +417,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             s.gpuUiMs = win.sumGpuUi / win.gpuProfSamples;
         }
         if (win.gpuGenSamples > 0) s.gpuGenMs = win.sumGpuGen / win.gpuGenSamples;
+        if (flowOk) s.sceneCuts = flow.PollSceneCuts(gpu.context.Get());  // значение запаздывает на секунду
         s.skippedUpdates = capture->SkippedUpdates();
         {
             std::lock_guard lock(statsMutex_);
@@ -435,9 +436,9 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         if (!cfg.selfTest && ++publishCount % kLogSummaryEverySec == 0)
             Log::Info("summary: game {:.1f} FPS, output {:.1f} FPS, generated {:.1f}/s, latency {:.1f} ms "
                       "(wait {:.1f} + to screen {:.1f}), GPU per generated frame {:.2f} ms, duplicates {:.1f}/s | since start: "
-                      "generated skipped {}, real dropped {}{}",
+                      "generated skipped {}, real dropped {}, scene cuts {}{}",
                       s.captureFps, s.outputFps, s.generatedFps, s.addedLatencyMs, s.latWaitMs, s.latDisplayMs,
-                      s.gpuGenMs, s.duplicatesPerSec, totals.skippedGen, totals.dropped,
+                      s.gpuGenMs, s.duplicatesPerSec, totals.skippedGen, totals.dropped, s.sceneCuts,
                       s.genNote.empty() ? "" : " | " + s.genNote);
         if (win.gpuSamples > 0)
             Log::Info("GPU diag: our work finished {:.1f} ms after Present (average), "
@@ -635,7 +636,17 @@ void Session::RenderThread(std::promise<std::string> initResult) {
 
         // 3а) Пирамида яркости нового кадра игры (при x2): нужна этой паре кадров и следующей,
         //     где этот кадр станет «предыдущим» — поэтому строим её даже без промежуточного кадра
-        if (flowOk && mode >= 2 && newArrived) ensurePyramid(cur);
+        if (flowOk && mode >= 2 && newArrived) {
+            ensurePyramid(cur);
+            // Маска HUD: какие пиксели давно не меняются (обновляется на каждый новый кадр игры)
+            if (prev.slot >= 0 && ring.BeginRead(prev.slot)) {
+                if (ring.BeginRead(cur.slot)) {
+                    flow.UpdateHudMask(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot));
+                    ring.EndRead(cur.slot);
+                }
+                ring.EndRead(prev.slot);
+            }
+        }
         profiler.Stamp(0);
 
         // 3б) Оптический поток в обе стороны: A→B и B→A (для выбора вектора в каждой точке)
@@ -646,6 +657,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             if (pyrA >= 0 && pyrB >= 0) {
                 flow.Compute(ctx, pyrA, pyrB, 0);
                 flow.Compute(ctx, pyrB, pyrA, 1);
+                flow.DetectSceneCut(ctx);  // смена сцены — интерполяция повторит кадр A (решение на GPU)
             }
         }
         profiler.Stamp(1);
@@ -656,8 +668,9 @@ void Session::RenderThread(std::promise<std::string> initResult) {
                 if (ring.BeginRead(cur.slot)) {
                     if (pyrA >= 0 && pyrB >= 0)
                         interp.Interpolate(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot), flow.Flow(0), flow.Flow(1),
-                                           flow.Luma(pyrA), flow.Luma(pyrB), flow.GridWidth(), flow.GridHeight(), t,
-                                           overlay.BackBufferRtv(), overlay.Width(), overlay.Height());
+                                           flow.Luma(pyrA), flow.Luma(pyrB), flow.CutState(), flow.HudMask(),
+                                           flow.GridWidth(), flow.GridHeight(), t, overlay.BackBufferRtv(),
+                                           overlay.Width(), overlay.Height());
                     else
                         interp.Blend(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot), t, overlay.BackBufferRtv(),
                                      overlay.Width(), overlay.Height());
