@@ -91,6 +91,9 @@ and the game time step of two consecutive frames, 0 = perfectly even):
 | x2 | 37.5 FPS | 75 FPS | 0.01 ms | 26 ms |
 | x2 | 30 FPS | 60 FPS | 5.0 ms (1-1-1-2) | 28 ms |
 | x3 | 20 FPS | 60 FPS | 5.0 ms | 43 ms |
+| x2 low latency | 30 FPS | 60 FPS | 4.9 ms | 12 ms |
+| x3 low latency | 20 FPS | 60 FPS | 4.9 ms | 10 ms |
+| Auto low latency | 40 FPS | 75 FPS | 0.4 ms | 27 ms |
 | Auto | 30 FPS | 75 FPS | 0.1 ms | 45 ms |
 | Auto | 40 FPS | 75 FPS | 0.1 ms | 37 ms |
 | Auto | 50 FPS | 75 FPS | 0.1 ms | 40 ms |
@@ -126,9 +129,32 @@ a bit below what it reaches on its own — and in GPU-heavy games prefer x2: it 
 - **GPU** — GPU time per generated frame (luma pyramid + HUD mask + optical flow in both directions +
   scene-cut check + interpolation), the average over all presented frames, and the stats panel.
 
-Tips to reduce the game's own latency: enable NVIDIA Reflex in the game if available (or set Low Latency
-Mode = Ultra in the NVIDIA Control Panel), turn off in-game VSync (in borderless mode there is no tearing
-anyway), and cap the game's FPS a bit below what your GPU sustains.
+- **GPU load** — how busy the GPU is (the busiest engine, as in Task Manager), by the game and by ElmujaFGen,
+  from Windows performance counters. At ≥95% the panel suggests capping the game's FPS (see below).
+
+### Latency: where it comes from and what helps
+
+Typical numbers for a game at 30 FPS on a 75 Hz monitor:
+
+| Part | How much | What helps |
+|---|---|---|
+| The game's own frame queue when the GPU is at ~100% | 30–60 ms | **Not ElmujaFGen's part, but the biggest one.** NVIDIA Reflex in the game if it has it; otherwise *Low Latency Mode = Ultra* in the NVIDIA Control Panel (DX11 games such as GTA V); and a frame rate cap ~10% below what the game reaches (in the game or *Max Frame Rate* in the NVIDIA Control Panel). The panel's **GPU load** line warns when the GPU is maxed out |
+| Composition + capture + our output | ~13 ms (one refresh) | Nothing without hooking into the game; the same for Lossless Scaling. A higher refresh rate shortens it |
+| Holding the game frame for the generated one ("between two frames") | x2: ½ interval (+17 ms), x3: ⅔, Auto: ~1 | **Low latency** option (below) |
+
+**Why not "our own Reflex"?** Reflex works inside the game: the game waits before reading input, so it never
+queues frames ahead. Doing that from outside means hooking into the game process — exactly what ElmujaFGen
+never does (anti-cheat). The driver-level settings above give much of the same effect without touching the game.
+
+**Low latency (experimental, tray menu).** Instead of holding the game frame back, ElmujaFGen shows it at once
+and extrapolates the next ones forward along the last motion (x2: the game frame, then T = 1.5; x3: T = 1⅓,
+1⅔; Auto shows the game half an interval later instead of a whole one). Self-test, 30 FPS on 75 Hz: x2
+28 → **12 ms**, x3 (20 FPS) 43 → **10 ms**, Auto (40 FPS) 37 → **27 ms** — x2/x3 become as fast as plain 1:1
+output. The price is image quality: extrapolation guesses where things will be, so edges of moving objects
+and repeating textures can wobble, and when the camera stops, one frame overshoots a little. On the quality
+test, a frame at T = 1.5 scores 17.3 dB against 14.5 dB for simply holding frame B (interpolation: 27.7 dB).
+
+Also turn off in-game VSync: in borderless mode there is no tearing anyway.
 
 ## Self-test (no game needed)
 
@@ -175,6 +201,8 @@ and has a static HUD — minimap, text lines, crosshair):
 
 Without the HUD mask the HUD areas score 33.3 dB (the crosshair falls apart over the panning background).
 At fractional positions (T = 1/3 and 2/3, 1080p) moving pixels score 25.3 dB with flow vs 16.1 dB with blending.
+Extrapolation (Low latency): T = 1.5 — 17.3 dB vs 14.5 dB for holding frame B, T = 2.0 — 15.0 vs 13.0 dB (the test
+scene rounds positions to whole pixels, so at T = 1.5 the reference itself is off by a pixel in places).
 
 | Option | Meaning |
 |---|---|
@@ -182,6 +210,7 @@ At fractional positions (T = 1/3 and 2/3, 1080p) moving pixels score 25.3 dB wit
 | `--capture dda\|wgc`, `--mode x1\|x2\|x3\|auto`, `--vrr on\|off`, `--click-through on\|off` | override settings |
 | `--test-scene`, `--test-fps F` | open the test scene / set its frame rate |
 | `--test-gpu-load N` | synthetic GPU load in the test scene (N × 64 MB copies per frame) |
+| `--low-latency on\|off` | low latency (extrapolation), see above |
 | `--auto-depth 1\|2` | diagnostics: Auto without / with a queued frame instead of choosing by itself |
 | `--interp blend` | build the generated frame by blending instead of optical flow (for comparison) |
 | `--flow-test [WxH]` | interpolation quality test (see above) |
@@ -254,6 +283,8 @@ The result is a single `build\Release\ElmujaFGen.exe` (static CRT, no DLLs next 
 - **x2 / x3 at a fixed refresh rate are even only when N × game FPS equals the refresh rate**; otherwise
   frames alternate between one and two refreshes (1-1-1-2). Auto is even at any FPS but costs about half a
   game frame interval more latency than x2.
+- **Low latency is extrapolation**: edges of moving objects and repeating textures can wobble, and when the
+  camera stops, one frame overshoots a little. Turn it off if that bothers you more than the latency.
 - **Auto right after start** presents a frame slightly earlier than needed and adapts: if a frame misses its
   refresh, one refresh is skipped (a short hitch) and the margin grows.
 - **VRR is experimental** and has not been tested on a working VRR setup yet; it most likely needs G-Sync /
@@ -273,6 +304,7 @@ src/
   main.cpp                  entry point, single instance
   app/App.*                 tray, hotkeys, tracking the game window, self-test
   app/Settings.*            settings.json
+  app/GpuLoad.*             GPU load from Windows performance counters (for the panel)
   app/TargetWindow.*        game window geometry, exe name
   capture/DdaCapture.*      DXGI Desktop Duplication (primary on Windows 10)
   capture/WgcCapture.*      Windows Graphics Capture

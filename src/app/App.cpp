@@ -30,6 +30,7 @@ enum : UINT {
     kMenuModeX3,
     kMenuModeAuto,
     kMenuVrr,
+    kMenuLowLatency,
     kMenuTestScene,
     kMenuOpenLogs,
     kMenuExit,
@@ -78,6 +79,8 @@ CommandLine CommandLine::Parse() {
             if (m) cl.genMode = m;
         } else if (a == L"--auto-depth" && hasValue)
             cl.autoDepth = std::clamp(_wtoi(argv[++i]), 0, 2);
+        else if (a == L"--low-latency" && hasValue)
+            cl.lowLatency = std::wstring(argv[++i]) != L"off";
         else if (a == L"--vrr" && hasValue)
             cl.vrr = std::wstring(argv[++i]) != L"off";
         else if (a == L"--interp" && hasValue)
@@ -159,6 +162,8 @@ int App::Run(const CommandLine& cmd) {
         if (*cmd.genMode != kGenOff) settings_.genMode = *cmd.genMode;
     }
     if (cmd.vrr) settings_.vrr = *cmd.vrr;
+    if (cmd.lowLatency) settings_.lowLatency = *cmd.lowLatency;
+    if (!gpuLoad_.Init()) Log::Info("GPU load counters are unavailable — the panel won't show GPU load");
 
     // Невидимое главное окно: нужно для трея, хоткеев и таймеров
     WNDCLASSEXW wc{};
@@ -326,6 +331,7 @@ bool App::StartSession(HWND hwnd) {
     cfg.diagGpu = cmd_.diagGpu;
     cfg.genMode = settings_.EffectiveMode();
     cfg.vrr = settings_.vrr;
+    cfg.lowLatency = settings_.lowLatency;
     cfg.autoDepth = cmd_.autoDepth;
     cfg.modeHotkey = modeHotkey_;
     cfg.diagDump = cmd_.diagDump;
@@ -383,6 +389,15 @@ void App::TrackTarget() {
             RestartSession();
             return;
         }
+    }
+
+    // Раз в секунду — загрузка видеокарты: всего, игрой и нами (по счётчикам Windows, без доступа к игре)
+    if (++trackTicks_ % 4 == 0) {
+        DWORD gamePid = 0;
+        GetWindowThreadProcessId(target_.hwnd, &gamePid);
+        GpuLoadMonitor::Sample load;
+        if (gpuLoad_.Measure(gamePid, GetCurrentProcessId(), &load))
+            session_->SetGpuLoad(load.total, load.game, load.ours);
     }
 
     // Оверлей показываем, только когда игра на переднем плане (иначе он закрыл бы другие окна)
@@ -456,6 +471,8 @@ void App::ShowTrayMenu() {
     CheckMenuRadioItem(menu, kMenuModeX2, kMenuModeAuto,
                        settings_.genMode == kGenX3 ? kMenuModeX3 : settings_.genMode == kGenAuto ? kMenuModeAuto : kMenuModeX2,
                        MF_BYCOMMAND);
+    AppendMenuW(menu, MF_STRING | check(settings_.lowLatency), kMenuLowLatency,
+                L"Low latency: show the game frame at once, extrapolate the rest (experimental)");
     AppendMenuW(menu, MF_STRING | check(settings_.vrr), kMenuVrr,
                 L"VRR / G-Sync / FreeSync: show x2/x3 frames at exact times");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -513,6 +530,12 @@ void App::HandleMenuCommand(UINT id) {
             break;
         case kMenuModeAuto:
             SetGenerationMode(kGenAuto);
+            break;
+        case kMenuLowLatency:
+            settings_.lowLatency = !settings_.lowLatency;
+            SaveSettings();
+            if (session_) session_->SetLowLatency(settings_.lowLatency);
+            Log::Info("Low latency (extrapolation): {}", settings_.lowLatency ? "on" : "off");
             break;
         case kMenuVrr:
             settings_.vrr = !settings_.vrr;
@@ -592,9 +615,10 @@ void App::FinishSelfTest() {
               s.clickThrough ? "yes" : "no", mirror == 1 ? "YES — ERROR" : mirror == 0 ? "no" : "not checked",
               s.skippedUpdates);
     const bool autoMode = s.genMode == kGenAuto;
-    const std::string genName = s.genMode < kGenX2 ? std::string("off")
-                                : autoMode         ? "auto (" + s.method + ")"
-                                                   : std::format("x{} ({})", s.genFactor, s.method);
+    const std::string genName = (s.genMode < kGenX2 ? std::string("off")
+                                 : autoMode         ? "auto (" + s.method + ")"
+                                                    : std::format("x{} ({})", s.genFactor, s.method)) +
+                                (s.genMode >= kGenX2 && s.lowLatency ? ", low latency" : "");
     Log::Info("SELF-TEST RESULT: generation {} | generated {:.1f}/s | duplicates dropped {:.1f}/s | "
               "GPU per generated frame {:.3f} ms, all frames {:.3f} ms, panel {:.3f} ms | scene cuts {}{}",
               genName, s.generatedFps, s.duplicatesPerSec, s.gpuGenMs, s.gpuFrameMs, s.gpuUiMs, s.sceneCuts,
@@ -610,6 +634,10 @@ void App::FinishSelfTest() {
               : s.vrrState == 1 ? " | VRR: active"
               : s.vrrState == 0 ? " | VRR: not active (fixed refresh)"
                                 : " | VRR: could not tell");
+
+    if (s.gpuTotalPct >= 0)
+        Log::Info("SELF-TEST RESULT: GPU load {:.0f}% (test scene {:.0f}%, ElmujaFGen {:.0f}%)", s.gpuTotalPct,
+                  s.gpuGamePct, s.gpuOursPct);
 
     // Критерии: захват успевает за сценой; вывод — сколько ждём в этом режиме; добавленная задержка
     // не больше ожидаемой для режима + ~1 период монитора (меньше схема с захватом экрана не даёт;
@@ -628,12 +656,13 @@ void App::FinishSelfTest() {
         // Auto: кадр на каждое обновление монитора, задержка — около интервала игры, ход ровный
         outputOk = s.outputFps > s.refreshHz * 0.9 && s.generatedFps > s.captureFps * 0.5;
         // С кадром в очереди (видеокарта занята) — на период больше
-        latencyLimit = periodMs * (s.autoDepth > 1 ? 3.5 : 2.5) + intervalMs + 3.0;
+        latencyLimit = periodMs * (s.autoDepth > 1 ? 3.5 : 2.5) + intervalMs * (s.lowLatency ? 0.5 : 1.0) + 3.0;
         pacingOk = s.pacingSamples < 20 || s.pacingErrMs < 2.0;
     } else if (factor >= 2) {
         // x2/x3: на каждый кадр игры — N − 1 промежуточных; кадр игры придержан на (N − 1)/N интервала
         outputOk = s.outputFps > s.captureFps * factor * 0.9 && s.generatedFps > s.captureFps * (factor - 1) * 0.8;
-        latencyLimit += intervalMs * (factor - 1) / factor;
+        // С низкой задержкой кадр игры не придерживается — как в режиме 1:1
+        if (!s.lowLatency) latencyLimit += intervalMs * (factor - 1) / factor;
     } else {
         outputOk = s.outputFps > s.captureFps * 0.9;
     }

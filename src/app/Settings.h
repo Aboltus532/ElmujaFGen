@@ -30,6 +30,7 @@ struct Settings {
     bool generation = true;    // генерация кадров включена (Ctrl+Alt+G)
     int genMode = kGenX2;      // какой режим генерации включать: kGenX2 / kGenX3 / kGenAuto (Ctrl+Alt+M)
     bool vrr = false;          // VRR / G-Sync: выводить кадры в точное время, без ожидания vblank
+    bool lowLatency = false;   // низкая задержка: кадр игры сразу, дальше экстраполяция (экспериментально)
 
     // Режим для сессии с учётом выключателя: kGenOff, если генерация выключена
     int EffectiveMode() const { return generation ? genMode : kGenOff; }

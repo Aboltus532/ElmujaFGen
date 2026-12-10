@@ -4,6 +4,7 @@
 // без хуков клавиатуры и без вмешательства в процесс игры.
 #pragma once
 
+#include "app/GpuLoad.h"
 #include "app/Settings.h"
 #include "app/TargetWindow.h"
 #include "pipeline/Session.h"
@@ -22,6 +23,7 @@ struct CommandLine {
     std::optional<bool> clickThrough;      // --click-through on|off
     std::optional<int> genMode;            // --mode x1|x2|x3|auto
     std::optional<bool> vrr;               // --vrr on|off
+    std::optional<bool> lowLatency;        // --low-latency on|off
     int autoDepth = 0;                     // --auto-depth 1|2 : диагностика — очередь кадров Auto задана явно
     bool diagDump = false;                 // --diag-dump : сохранить один промежуточный кадр и соседей в PNG
     bool useBlend = false;                 // --interp blend|flow : промежуточный кадр смешиванием (для сравнения)
@@ -76,6 +78,8 @@ private:
 
     HWND hwnd_ = nullptr;
     std::string modeHotkey_ = "Ctrl+Alt+M";  // какой хоткей режимов удалось занять
+    GpuLoadMonitor gpuLoad_;                 // загрузка видеокарты по счётчикам Windows (для панели)
+    int trackTicks_ = 0;
     Settings settings_;
     CommandLine cmd_;
     std::filesystem::path exeDir_, logDir_, settingsFile_;

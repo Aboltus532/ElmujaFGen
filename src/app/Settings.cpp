@@ -42,6 +42,7 @@ bool Settings::Load(const std::filesystem::path& file) {
         generation = j.value("generation", mode != kGenOff);
         genMode = mode >= kGenX2 ? mode : kGenX2;
         vrr = j.value("vrr", vrr);
+        lowLatency = j.value("lowLatency", lowLatency);
         return true;
     } catch (const std::exception& e) {
         Log::Warn("Failed to read settings.json: {}", e.what());
@@ -58,6 +59,7 @@ bool Settings::Save(const std::filesystem::path& file) const {
     j["generation"] = generation;
     j["genMode"] = GenModeName(genMode);
     j["vrr"] = vrr;
+    j["lowLatency"] = lowLatency;
 
     std::ofstream out(file);
     if (!out) return false;

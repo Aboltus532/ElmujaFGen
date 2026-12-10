@@ -19,6 +19,7 @@ struct StatsSnapshot {
     double duplicatesPerSec = 0;  // повторов кадра, отброшенных фильтром
     bool dedupOn = false;         // фильтр повторов включён
     int genMode = 1;              // kGenOff / kGenX2 / kGenX3 / kGenAuto (Settings.h)
+    bool lowLatency = false;      // режим низкой задержки (экстраполяция)
     int genFactor = 1;            // x2/x3: сколько кадров выводим на кадр игры сейчас (x3 → x2, если не помещается)
     std::string genNote;          // почему генерация сейчас не работает (пусто — работает)
     double gpuFrameMs = 0;        // GPU: наша работа над кадром, в среднем по всем выведенным
@@ -36,6 +37,7 @@ struct StatsSnapshot {
     int autoDepth = 1;           // Auto: 2 — один кадр в очереди (видеокарта занята игрой)
     std::string vrrHint;         // почему VRR не может работать (например, NVIDIA + HDMI)
     std::string modeHotkey = "Ctrl+Alt+M";
+    double gpuTotalPct = -1, gpuGamePct = 0, gpuOursPct = 0;  // загрузка видеокарты (−1 — не измерена)
     bool vrrOn = false;          // VRR запрошен и видеокарта разрешает tearing
     bool vrrRequested = false;
     int vrrState = -1;           // 1 — кадры показываются вне сетки обновлений (VRR работает), 0 — нет, −1 — неясно

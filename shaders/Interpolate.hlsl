@@ -7,6 +7,10 @@
 // объекта размазывается). Поэтому пробуем кандидатов — векторы соседних блоков обоих потоков —
 // и берём тот, при котором точки pA и pB лучше всего совпадают по яркости (небольшое окно «крестом»).
 // Так делают интерполяторы в телевизорах (двунаправленный поиск в точке промежуточного кадра).
+//
+// T > 1 — экстраполяция (режим низкой задержки): кадр «после B», как если бы движение продолжилось.
+// Подбор вектора тот же (точки pA и pB по-прежнему лежат на одной траектории), но цвет — только из B:
+// кадр A старше, и смешивать с ним значило бы вычитать прошлое.
 
 Texture2D<float4> FrameA : register(t0);
 Texture2D<float4> FrameB : register(t1);
@@ -78,7 +82,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     // HUD (маска по истории, HudMask.hlsl): пиксель не менялся kHudFrames пар кадров подряд — выводим
     // его на месте. Иначе на однотонном фоне гипотеза «здесь фон, сдвинутый на вектор фона» совпадает
     // так же идеально, как «здесь неподвижный прицел», и прицел распадается (стенд: HUD 33 дБ).
-    if (IsHud(p)) return lerp(FrameA.Load(pi), FrameB.Load(pi), T);
+    if (IsHud(p)) return T >= 1 ? FrameB.Load(pi) : lerp(FrameA.Load(pi), FrameB.Load(pi), T);
 
     float2 best = 0;
     float bestCost = 1e9;
@@ -99,5 +103,5 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
 
     const float4 cA = FrameA.SampleLevel(Linear, (p - T * best) * InvSize, 0);
     const float4 cB = FrameB.SampleLevel(Linear, (p + (1 - T) * best) * InvSize, 0);
-    return lerp(cA, cB, T);
+    return T >= 1 ? cB : lerp(cA, cB, T);
 }

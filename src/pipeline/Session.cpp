@@ -66,6 +66,13 @@ constexpr double kAutoMinLeadMs = 4.0;
 // Через kAutoDepthRetryMs без опозданий пробуем снова без очереди; если опоздания вернулись сразу,
 // следующая попытка — вдвое позже.
 constexpr double kAutoDepthRetryMs = 20000.0;
+// Низкая задержка (экспериментально). Интерполяция «между двумя кадрами» всегда придерживает кадр игры:
+// x2 — на полинтервала (игра 30 FPS — +16.7 мс). Вместо этого кадр игры показывается сразу, а следующие —
+// экстраполяцией вперёд по движению последней пары (T > 1); Auto показывает момент на полинтервала позже.
+// Цена — артефакты: ошибки потока при экстраполяции растут вместе с T (стенд: 17 дБ при T = 1.5 против
+// 28 дБ интерполяции), а на остановке камеры кадр «проскакивает» вперёд. Дальше kMaxExtrapolation
+// интервала вперёд не заглядываем.
+constexpr float kMaxExtrapolation = 0.67f;
 // Auto: T ближе к 0 или 1, чем это, — показываем сам кадр игры (интерполяция ничего не добавит)
 constexpr float kAutoSnapT = 0.02f;
 // Сколько кадров игры держит рендер-поток. Auto в момент прихода нового кадра ещё показывает
@@ -377,6 +384,7 @@ bool Session::Start(const SessionConfig& cfg, std::string* error) {
     showStats_ = cfg.showStats;
     genMode_ = cfg.genMode;
     vrr_ = cfg.vrr;
+    lowLatency_ = cfg.lowLatency;
     mirror_ = -1;
 
     std::promise<std::string> promise;
@@ -395,6 +403,13 @@ bool Session::Start(const SessionConfig& cfg, std::string* error) {
 void Session::Stop() {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
+}
+
+void Session::SetGpuLoad(double total, double game, double ours) {
+    std::lock_guard lock(statsMutex_);
+    stats_.gpuTotalPct = total;
+    stats_.gpuGamePct = game;
+    stats_.gpuOursPct = ours;
 }
 
 StatsSnapshot Session::GetStats() const {
@@ -528,6 +543,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
     int64_t autoDepthSinceQpc = 0;
     double autoDepthRetryMs = kAutoDepthRetryMs;
     int lastMode = 0;
+    bool lastLowLat = lowLatency_.load();
     std::deque<PendingPresent> pending;
     StatsWindow win;
     win.start = sessionStart;
@@ -676,6 +692,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         s.dedupOn = dedup.Enabled();
         s.genMode = mode;
         s.genFactor = mode == kGenAuto ? 0 : genFactor;
+        s.lowLatency = lowLatency_.load();  // загрузка видеокарты уже в s: её присылает главный поток (SetGpuLoad)
         s.genNote = genNote;
         s.latCaptureMs = s.latWaitMs = s.latDisplayMs = s.addedLatencyMs = 0;
         if (win.lagSamples > 0) s.latCaptureMs = win.sumLag / win.lagSamples;
@@ -752,12 +769,14 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         totals.autoHolds += win.autoHolds;
         totals.autoSkipped += win.autoSkipped;
         if (!cfg.selfTest && ++publishCount % kLogSummaryEverySec == 0)
-            Log::Info("summary: game {:.1f} FPS, output {:.1f} FPS, mode {}, generated {:.1f}/s, latency {:.1f} ms "
+            Log::Info("summary: game {:.1f} FPS, output {:.1f} FPS, mode {}{}, generated {:.1f}/s, latency {:.1f} ms "
                       "(wait {:.1f} + to screen {:.1f}), pacing {:.1f} ms, GPU per generated frame {:.2f} ms, "
-                      "duplicates {:.1f}/s{}{} | since start: generated skipped {}, real dropped {}, auto holds {}, "
+                      "duplicates {:.1f}/s, GPU load {:.0f}% (game {:.0f}%, ours {:.0f}%){}{} | since start: generated skipped {}, real dropped {}, auto holds {}, "
                       "auto skipped {}, scene cuts {}{}",
-                      s.captureFps, s.outputFps, GenModeName(mode), s.generatedFps, s.addedLatencyMs, s.latWaitMs,
-                      s.latDisplayMs, s.pacingErrMs, s.gpuGenMs, s.duplicatesPerSec,
+                      s.captureFps, s.outputFps, GenModeName(mode), s.lowLatency ? " low latency" : "", s.generatedFps,
+                      s.addedLatencyMs, s.latWaitMs,
+                      s.latDisplayMs, s.pacingErrMs, s.gpuGenMs, s.duplicatesPerSec, s.gpuTotalPct, s.gpuGamePct,
+                      s.gpuOursPct,
                       s.vrrOn ? (vrrState == 1 ? ", VRR active" : vrrState == 0 ? ", VRR not active" : ", VRR ?") : "",
                       mode == kGenAuto ? std::format(", auto: delay {:.1f} ms, lead {:.1f} ms, queue {}", autoDelayMs,
                                                      autoLeadMs, autoDepth - 1)
@@ -926,6 +945,11 @@ void Session::RenderThread(std::promise<std::string> initResult) {
 
         const int mode = genMode_.load();
         const bool vrrOn = vrr_.load() && gpu.tearingSupported;
+        const bool lowLat = lowLatency_.load();
+        if (lowLat != lastLowLat) {
+            lastLowLat = lowLat;
+            lastMode = 0;  // сбросить расписание и задержку Auto, как при смене режима
+        }
         if (mode != lastMode) {
             stepNext = 0;  // расписание пары от прошлого режима не нужно
             genNote.clear();
@@ -1001,7 +1025,8 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             if (streaming) {
                 // Задержка: интервал игры + опоздание кадров к нам + запас. Растёт сразу (иначе экран
                 // догонит игру и встанет), уменьшается медленно (0.05 мс за обновление — незаметно глазу)
-                const double target = gameMs + std::max(lagMaxMs, 0.0) + kAutoMarginMs;
+                // С низкой задержкой — на полинтервала меньше: последние полинтервала — экстраполяция
+                const double target = gameMs * (lowLat ? 0.5 : 1.0) + std::max(lagMaxMs, 0.0) + kAutoMarginMs;
                 if (autoDelayMs <= 0.0 || std::abs(target - autoDelayMs) > gameMs)
                     autoDelayMs = target;
                 else
@@ -1009,7 +1034,21 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             }
             const int64_t c = presentAt - MsToQpc(autoDelayMs);
             const HeldFrame& newest = hist.back();
-            if (!streaming || c >= newest.time) {
+            // Низкая задержка: момент c — уже после новейшего кадра игры → экстраполяция по последней паре
+            float extraT = 0.0f;
+            if (lowLat && streaming && hist.size() >= 2 && c > newest.time) {
+                const HeldFrame& A = hist[hist.size() - 2];
+                const double gap = QpcToMs(newest.time - A.time);
+                const float t = gap > 0.0 ? float(QpcToMs(c - A.time) / gap) : 0.0f;
+                if (gap <= kGenMaxIntervalMs && t <= 1.0f + kMaxExtrapolation) extraT = t;
+            }
+            if (extraT > 1.0f + kAutoSnapT) {
+                plan.kind = PresentKind::Generated;
+                plan.a = hist.size() - 2;
+                plan.b = hist.size() - 1;
+                plan.t = extraT;
+                plan.contentQpc = c;
+            } else if (!streaming || c >= newest.time) {
                 // Следующего кадра игры ещё нет — показываем последний (на экране — пауза, т. е. рывок)
                 plan.kind = newest.meta.frameId == lastShownId ? PresentKind::Repeat : PresentKind::Real;
                 plan.a = plan.b = hist.size() - 1;
@@ -1119,9 +1158,10 @@ void Session::RenderThread(std::promise<std::string> initResult) {
                 plan.a = havePrev ? cur - 1 : cur;
                 plan.b = cur;
                 if (wantGen && !(queueBusy && noSlack)) {
-                    // Первый промежуточный (T = 1/N) — сейчас, остальные и сам кадр игры — через I/N
-                    plan.kind = PresentKind::Generated;
-                    plan.t = 1.0f / float(n);
+                    // Первый промежуточный (T = 1/N) — сейчас, остальные и сам кадр игры — через I/N.
+                    // С низкой задержкой — наоборот: кадр игры сейчас, за ним экстраполяция (T = 1 + k/N).
+                    plan.kind = lowLat ? PresentKind::Real : PresentKind::Generated;
+                    plan.t = lowLat ? 1.0f : 1.0f / float(n);
                     plan.step = 1;
                     stepN = n;
                     stepIntervalMs = intervalMs;
@@ -1137,7 +1177,10 @@ void Session::RenderThread(std::promise<std::string> initResult) {
                 plan.a = havePrev ? cur - 1 : cur;
                 plan.b = cur;
                 plan.step = stepNext;
-                if (stepNext < stepN && havePrev) {
+                if (lowLat && havePrev) {
+                    plan.kind = PresentKind::Generated;
+                    plan.t = 1.0f + float(stepNext - 1) / float(stepN);
+                } else if (!lowLat && stepNext < stepN && havePrev) {
                     plan.kind = PresentKind::Generated;
                     plan.t = float(stepNext) / float(stepN);
                 } else {
@@ -1319,7 +1362,8 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         if (plan.step > 0) {
             if (plan.step == 1) stepBase = presentQpc;
             stepNext = plan.step + 1;
-            if (stepNext > stepN || plan.kind == PresentKind::Real) stepNext = 0;
+            // Кадр игры в середине расписания (не смогли построить промежуточный) — пара закончена
+            if (stepNext > stepN || (plan.kind == PresentKind::Real && plan.step > 1)) stepNext = 0;
         }
 
         // 6) Когда показаны прошлые Present, сколько заняла работа на GPU

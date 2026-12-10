@@ -165,6 +165,10 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
     int timed = 0;
     double sumFracGen = 0, sumFracBlend = 0;  // дробное положение T = 1/3, 2/3 (x3, Auto)
     int fracN = 0;
+    // Экстраполяция (низкая задержка): кадр в момент t0 + Δ + kΔ по паре (A, B), рядом — «повтор B»
+    // (что видно без сгенерированного кадра в этот момент)
+    double sumExtra[2] = {}, sumHoldB[2] = {};
+    int extraN = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const Case& c = cases[i];
         buildHistory(c.t0, c.dt, 0);
@@ -246,6 +250,32 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
             Log::Info("case {:2}: fractional T | PSNR moving pixels at T = 1/3: flow {:.2f} dB, blend {:.2f} | "
                       "T = 2/3: flow {:.2f} dB, blend {:.2f}",
                       i, fg[0], fl[0], fg[1], fl[1]);
+
+            double ex[2] = {}, hb[2] = {};
+            const float ts[2] = {2.0f, 1.5f};  // при T = 2 позиции сцены целые (при 1.5 эталон округлён на пиксель)
+            for (int k = 0; k < 2; ++k) {
+                DrawTestScene(ctx1.Get(), truth.rtv.Get(), width, height, c.t0 + c.dt * ts[k]);
+                interp.Interpolate(ctx, frameA.srv.Get(), frameB.srv.Get(), flow.Flow(0), flow.Flow(1), flow.Luma(0),
+                                   flow.Luma(1), flow.CutState(), flow.HudMask(), flow.GridWidth(), flow.GridHeight(),
+                                   ts[k], gen.rtv.Get(), w, h);
+                const auto mt = Read(device, ctx, truth.tex.Get(), w, h);
+                const auto gt = Read(device, ctx, gen.tex.Get(), w, h);
+                std::vector<uint8_t> mov(size_t(w) * h);
+                for (size_t p = 0; p < mov.size(); ++p)
+                    mov[p] = memcmp(&b[p * 4], &mt[p * 4], 3) != 0 || memcmp(&a[p * 4], &b[p * 4], 3) != 0;
+                if (i == 0 && k == 0) {
+                    SaveTexturePng(device, ctx, gen.tex.Get(), logDir / "flowtest_7_extrapolated.png");
+                    SaveTexturePng(device, ctx, truth.tex.Get(), logDir / "flowtest_8_extrapolated_truth.png");
+                }
+                ex[k] = Psnr(gt, mt, mov);
+                hb[k] = Psnr(b, mt, mov);
+                sumExtra[k] += ex[k];
+                sumHoldB[k] += hb[k];
+            }
+            ++extraN;
+            Log::Info("case {:2}: extrapolation | PSNR moving pixels at T = 2.0: flow {:.2f} dB, hold B {:.2f} | "
+                      "T = 1.5: flow {:.2f} dB, hold B {:.2f}",
+                      i, ex[0], hb[0], ex[1], hb[1]);
         }
 
         if (i == 0) {
@@ -297,6 +327,10 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
     Log::Info("FLOW TEST RESULT: fractional position (x3, Auto), moving pixels at T = 1/3 and 2/3: flow {:.2f} dB, "
               "blend {:.2f} dB ({} frames)",
               fracGen, fracBlend, fracN);
+    if (extraN > 0)
+        Log::Info("FLOW TEST RESULT: extrapolation (low latency), moving pixels: T = 2.0 flow {:.2f} dB vs hold B "
+                  "{:.2f} dB | T = 1.5 flow {:.2f} dB vs hold B {:.2f} dB ({} cases)",
+                  sumExtra[0] / extraN, sumHoldB[0] / extraN, sumExtra[1] / extraN, sumHoldB[1] / extraN, extraN);
     const bool flowOk = gen_ > blend_ + 3.0 && fracGen > fracBlend + 3.0;
     // HUD: зоны HUD тестовой сцены (с запасом 8 пикселей). До маски HUD (этап 3) здесь было 33.3 дБ.
     // «Неподвижные пиксели» в целом — только для сведения: туда попадают и однотонные куски движущегося

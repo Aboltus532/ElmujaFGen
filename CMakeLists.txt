@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(ElmujaFGen VERSION 0.5.1 LANGUAGES CXX)
+project(ElmujaFGen VERSION 0.5.2 LANGUAGES CXX)
 
 # --- Общие настройки компилятора ---
 set(CMAKE_CXX_STANDARD 20)
@@ -76,6 +76,7 @@ target_link_libraries(ElmujaFGen PRIVATE
     d3d11 dxgi dwmapi
     windowscodecs               # WIC: сохранение кадров в PNG (диагностика)
     windowsapp                  # C++/WinRT (Windows Graphics Capture)
+    pdh                         # загрузка видеокарты по счётчикам Windows (панель)
     shell32 user32)
 
 # Visual Studio: запускаемый проект по умолчанию

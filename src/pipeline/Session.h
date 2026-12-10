@@ -29,6 +29,7 @@ struct SessionConfig {
     bool gpuPriority = true;     // поднять приоритет процесса на видеокарте (см. RaiseProcessGpuPriority)
     int genMode = 2;             // kGenOff / kGenX2 / kGenX3 / kGenAuto (см. Settings.h)
     bool vrr = false;            // VRR: x2/x3 выводятся в точное время (Present без ожидания vblank)
+    bool lowLatency = false;     // низкая задержка: кадр игры сразу, дальше экстраполяция (экспериментально)
     int autoDepth = 0;           // Auto: 0 — очередь кадров подбирается сама, 1/2 — задана (--auto-depth, диагностика)
     std::string modeHotkey;      // каким хоткеем переключаются режимы (для панели)
     bool diagDump = false;       // диагностика: сохранить один промежуточный кадр и его соседей в PNG
@@ -51,6 +52,9 @@ public:
     void SetShowStats(bool v) { showStats_ = v; }
     void SetGenMode(int mode) { genMode_ = mode; }  // переключение режима на лету
     void SetVrr(bool on) { vrr_ = on; }
+    void SetLowLatency(bool on) { lowLatency_ = on; }
+    // Загрузка видеокарты, % (меряет главный поток по счётчикам Windows): всего, игрой и нами
+    void SetGpuLoad(double total, double game, double ours);
     StatsSnapshot GetStats() const;
 
     // Самопроверка: попал ли оверлей в собственный захват. -1 — не проверяли, 0 — нет, 1 — да
@@ -68,6 +72,7 @@ private:
     std::atomic<int> mirror_{-1};
     std::atomic<int> genMode_{2};
     std::atomic<bool> vrr_{false};
+    std::atomic<bool> lowLatency_{false};
 
     mutable std::mutex statsMutex_;
     StatsSnapshot stats_;

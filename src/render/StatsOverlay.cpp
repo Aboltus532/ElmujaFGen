@@ -77,7 +77,9 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
             else
                 ImGui::Text("Game:   %5.1f FPS", s.captureFps);
             ImGui::Text("Output: %5.1f FPS   (monitor %.0f Hz%s)", s.outputFps, s.refreshHz, s.vrrOn ? ", VRR" : "");
-            const char* mode = s.genMode == kGenAuto ? "Auto" : GenModeName(s.genMode);
+            char mode[32];
+            snprintf(mode, sizeof(mode), "%s%s", s.genMode == kGenAuto ? "Auto" : GenModeName(s.genMode),
+                     s.lowLatency ? " low latency" : "");
             if (s.genMode < kGenX2)
                 ImGui::TextDisabled("Generation: off (Ctrl+Alt+G to enable)");
             else if (!s.genNote.empty())
@@ -110,6 +112,15 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
                                 s.displayMeasured ? "" : "~", s.latDisplayMs);
             ImGui::Text("GPU: %.2f ms per generated frame  (all frames %.2f, panel %.2f)", s.gpuGenMs, s.gpuFrameMs,
                         s.gpuUiMs);
+            if (s.gpuTotalPct >= 0) {
+                ImGui::Text("GPU load: %.0f%%  (game %.0f%%, ElmujaFGen %.0f%%)", s.gpuTotalPct, s.gpuGamePct,
+                            s.gpuOursPct);
+                // Видеокарта упёрлась: игра копит кадры в очереди — это и есть задержка, которую убирает Reflex
+                if (s.gpuTotalPct >= 95.0)
+                    ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1),
+                                       "  GPU maxed out: the game queues frames (+latency). Cap its FPS ~10%% lower\n"
+                                       "  or enable Reflex / NVIDIA Low Latency Mode Ultra");
+            }
             if (!s.clickThrough) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Overlay is not click-through");
             if (!s.warning.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", s.warning.c_str());
             ImGui::TextDisabled("Ctrl+Alt+G on/off · %s x2/x3/Auto · Ctrl+Alt+O hide · Ctrl+Alt+F stop",
