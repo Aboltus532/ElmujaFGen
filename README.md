@@ -8,11 +8,11 @@ the game window and shows it — with generated in-between frames — in its own
 **Nothing is injected into the game process**: no DLLs, no hooks, no memory reading, no file changes.
 Capture uses standard Windows APIs (DXGI Desktop Duplication or Windows Graphics Capture).
 
-> **Status: early development (stage 4 of 6).** The generated frame is built by **optical flow**
+> **Status: early development (stage 5 of 6).** The generated frame is built by **optical flow**
 > (compute shaders, works on any DirectX 11 GPU): every pixel is taken from where it moved in the two
-> neighbouring game frames, so moving objects no longer ghost. The **HUD** (crosshair, minimap, text) stays
-> in place instead of floating with the background, and **scene cuts** (camera cuts, loading screens,
-> menus) are detected — the previous frame is repeated instead of a garbled in-between frame.
+> neighbouring game frames, so moving objects don't ghost; the **HUD** stays in place and **scene cuts** are
+> detected. Three generation modes: **x2**, **x3** and **Auto** — a frame on every monitor refresh with an even
+> timeline at any game FPS (no 1-1-1-2 judder), plus an experimental **VRR** option.
 
 | Stage | What | Status |
 |---|---|---|
@@ -20,8 +20,8 @@ Capture uses standard Windows APIs (DXGI Desktop Duplication or Windows Graphics
 | 2 | Duplicate-frame filter, **x2** mode (blend), output pacing, GPU timestamps to CSV | done |
 | 3 | Optical flow (compute shaders) + interpolation | done (NVIDIA Optical Flow hardware path: planned) |
 | 4 | HUD mask, scene-cut detection | done |
-| 5 | Pacing, VRR / G-Sync, x2 / x3 | next |
-| 6 | Settings UI, profiles, profiling and optimization | planned |
+| 5 | Pacing, VRR / G-Sync, x2 / x3 / Auto | done (VRR: experimental) |
+| 6 | Settings UI, profiles, profiling and optimization | next |
 
 > **Disclaimer.** ElmujaFGen does not touch the game process, but it is unsigned test software:
 > use it at your own risk. No guarantee is given about how any anti-cheat treats it.
@@ -43,25 +43,74 @@ Capture uses standard Windows APIs (DXGI Desktop Duplication or Windows Graphics
 |---|---|
 | Ctrl+Alt+F | start on the active window / stop |
 | Ctrl+Alt+O | show / hide the stats panel |
-| Ctrl+Alt+G | frame generation x2 ↔ 1:1 output (on the fly) |
+| Ctrl+Alt+G | frame generation on ↔ off (1:1 output), on the fly |
+| Ctrl+Alt+M | generation mode: x2 → x3 → Auto |
 
 Tray menu (right click): capture method (DDA / WGC), click-through overlay, per-frame CSV log,
-frame generation, test scene, logs folder, exit. Settings are stored in `settings.json` next to the exe,
-logs in the `logs` folder.
+frame generation and its mode, VRR, test scene, logs folder, exit. Settings are stored in `settings.json`
+next to the exe, logs in the `logs` folder.
+
+### Generation modes
+
+Switch on the fly with **Ctrl+Alt+M** (x2 → x3 → Auto) or in the tray menu; **Ctrl+Alt+G** turns generation
+on and off.
+
+- **x2** (default) — one generated frame per game frame. It is shown as soon as a game frame arrives, the game
+  frame itself half an interval later: the lowest latency of the generation modes (+½ game frame interval).
+  Needs the game to be no faster than ~1/1.8 of the refresh rate (**up to ~41 FPS at 75 Hz**, ~33 at 60 Hz,
+  ~80 at 144 Hz). Perfectly even only when twice the game FPS equals the refresh rate (37.5 FPS at 75 Hz);
+  otherwise frames stay on screen for one or two refreshes (1-1-1-2 at 30 FPS on 75 Hz).
+- **x3** — two generated frames per game frame. Needs the game to be no faster than ~1/2.8 of the refresh
+  rate (up to ~26 FPS at 75 Hz, ~51 at 144 Hz); if there is no room, it runs as x2. Latency +⅔ interval.
+- **Auto** — a frame on **every refresh** of the monitor. Each one shows the game at "now minus a delay", at a
+  fractional position between the two neighbouring game frames, so the picture moves exactly one refresh
+  further every refresh — at any game FPS below the refresh rate: no 1-1-1-2 judder, and it also works
+  where x2 has no room (45–70 FPS at 75 Hz). The price is latency: about one game frame interval plus a few
+  ms (~40 ms at 40–60 FPS on 75 Hz, ~50 ms at 30 FPS) instead of half an interval for x2.
+- **VRR (experimental)** — tray option *VRR / G-Sync / FreeSync*. With x2 and x3, frames are presented at the
+  exact moment instead of waiting for the next refresh, so a variable-refresh monitor shows them evenly
+  (no 1-1-1-2). Works only if the driver applies VRR to the overlay window (G-Sync / FreeSync enabled for
+  windowed mode). The panel says whether it is active: ElmujaFGen measures how long the monitor's refreshes
+  last. Not verified on a VRR monitor yet (on a fixed 75 Hz monitor it correctly reports "not active").
+
+Game frames come from Windows with timestamps rounded to refreshes (a 28 FPS game on 75 Hz shows intervals of
+26.7 and 40 ms instead of an even 35.7). ElmujaFGen estimates the game's own even timeline from them (a
+phase-locked loop over the last 24 frames that also accounts for an occasional lost frame) and interpolates
+by it — otherwise the generated frames would repeat the unevenness.
+
+Self-test results (RTX 3070 Ti, 1080p, 75 Hz, DDA; *pacing* = average difference between the screen time step
+and the game time step of two consecutive frames, 0 = perfectly even):
+
+| Mode | Game | Output | Pacing | Added latency |
+|---|---|---|---|---|
+| 1:1 | 37.5 FPS | 37.5 FPS | 0.03 ms | 13 ms |
+| x2 | 37.5 FPS | 75 FPS | 0.01 ms | 26 ms |
+| x2 | 30 FPS | 60 FPS | 5.0 ms (1-1-1-2) | 28 ms |
+| x3 | 20 FPS | 60 FPS | 5.0 ms | 43 ms |
+| Auto | 30 FPS | 75 FPS | 0.1 ms | 46–53 ms |
+| Auto | 40 FPS | 75 FPS | 0.1 ms | 38–40 ms |
+| Auto | 50 FPS | 75 FPS | 0.1 ms | 40 ms |
+| Auto | 60 FPS | 75 FPS | 0.1–0.9 ms | 37 ms |
 
 ### Stats panel
 
 - **Game** — new game frames per second received from capture (duplicates are filtered out; how many —
   in parentheses).
-- **Output** — frames per second ElmujaFGen shows. With x2 ≈ 2 × Game; in 1:1 mode ≈ Game.
-- **Generation x2** — generated frames per second, or why generation is paused. x2 needs room for an extra
-  frame between two game frames: the game must not be faster than ~1/1.8 of the refresh rate
-  (**up to ~41 FPS at 75 Hz**, ~33 at 60 Hz, ~80 at 144 Hz). Faster games are shown 1:1 for now.
-- **Added latency** — how much later a real game frame reaches the screen than it would without ElmujaFGen:
-  `capture` (DWM → our thread) + `wait` (our thread → Present) + `to screen` (Present → display).
-  In 1:1 mode about one refresh period (~13 ms at 75 Hz). With x2, **half the game frame interval** is added
-  on top: the generated frame is shown first, so the real one is held back (game at 30 FPS → +16.7 ms).
-  Every "between two frames" generator works this way. A `~` means the `to screen` part is estimated.
+- **Output** — frames per second ElmujaFGen shows: x2 ≈ 2 × Game, x3 ≈ 3 × Game, Auto ≈ the refresh rate,
+  1:1 ≈ Game.
+- **Generation x2 / x3 / Auto** — generated frames per second, or why generation is paused (x2 has no room
+  for an extra frame, x3 runs as x2, the game is as fast as the monitor). For Auto, the next line shows how far
+  behind the newest game frame the picture is and how often it had to wait for the game.
+- **Pacing** — average difference between the screen time step and the game time step of two consecutive
+  frames: 0 = perfectly even; ~5 ms at 75 Hz is the 1-1-1-2 judder of x2 at 30 FPS.
+- **VRR** — shown when the VRR option is on: active, not active (Windows shows the overlay at a fixed
+  refresh) or still checking.
+- **Added latency** — how much later a moment of the game reaches the screen than it would without
+  ElmujaFGen, averaged over all shown frames (a generated frame shows a moment between two game frames):
+  `capture` (how late a game frame reaches us) + `wait` (→ Present, including holding a game frame back for
+  the generated ones) + `to screen` (Present → display). In 1:1 mode about one refresh period (~13 ms at
+  75 Hz). x2 adds **half the game frame interval** (game at 30 FPS → +16.7 ms), x3 two thirds, Auto about one
+  interval — every "between two frames" generator works this way. A `~` means `to screen` is estimated.
 - **Scene cuts** — how many times since the start the frames were too different to interpolate
   (the previous frame was repeated instead).
 - **GPU** — GPU time per generated frame (luma pyramid + HUD mask + optical flow in both directions +
@@ -83,8 +132,13 @@ The scene runs as a separate process (`--scene-only`, log in `logs\testscene.log
 ```powershell
 .\ElmujaFGen.exe --selftest 8 --capture wgc --mode x2 --test-fps 30
 ```
+```powershell
+.\ElmujaFGen.exe --selftest 10 --capture dda --mode auto --test-fps 40
+```
 
-The release zip also contains `selftest.cmd`, which runs both checks and opens the log.
+Each mode has its own criteria: x2/x3 — output ≈ N × game and latency within 1.5 refreshes + the held-back part
+of the interval; Auto — output ≈ the refresh rate, pacing under 2 ms. The release zip also contains
+`selftest.cmd`, which runs DDA, WGC and Auto checks and opens the log.
 
 ### Interpolation quality test
 
@@ -93,8 +147,9 @@ The release zip also contains `selftest.cmd`, which runs both checks and opens t
 reference (PSNR, higher is better) — next to simple blending and to repeating frame A — separately for
 moving pixels and for the HUD. Before each case it feeds 10 earlier frames, so the HUD mask has a history,
 as in a real session. It also checks scene-cut detection: 4 real cuts (a different "location" of the scene)
-must be found, 16 normal frame pairs must not. GPU time per stage is measured too. Results go to
-`logs\flowtest.log`, the frames of the first case to `logs\flowtest_*.png`.
+must be found, 16 normal frame pairs must not. For x3 and Auto, the 30 FPS cases are also checked at
+fractional positions T = 1/3 and 2/3 against references at t0+Δ/3 and t0+2Δ/3. GPU time per stage is
+measured too. Results go to `logs\flowtest.log`, the frames of the first case to `logs\flowtest_*.png`.
 
 ```powershell
 .\ElmujaFGen.exe --flow-test 2560x1440
@@ -109,11 +164,12 @@ and has a static HUD — minimap, text lines, crosshair):
 | 2560×1440 | 27.9 / 15.3 / 13.1 dB | 35.4 dB | 4 of 4 | 0 of 16 | 2.3 ms |
 
 Without the HUD mask the HUD areas score 33.3 dB (the crosshair falls apart over the panning background).
+At fractional positions (T = 1/3 and 2/3, 1080p) moving pixels score 25.3 dB with flow vs 16.1 dB with blending.
 
 | Option | Meaning |
 |---|---|
 | `--selftest N` | run the self-test for N seconds and exit (exit code 0 = OK) |
-| `--capture dda\|wgc`, `--mode x1\|x2`, `--click-through on\|off` | override settings |
+| `--capture dda\|wgc`, `--mode x1\|x2\|x3\|auto`, `--vrr on\|off`, `--click-through on\|off` | override settings |
 | `--test-scene`, `--test-fps F` | open the test scene / set its frame rate |
 | `--test-gpu-load N` | synthetic GPU load in the test scene (N × 64 MB copies per frame) |
 | `--interp blend` | build the generated frame by blending instead of optical flow (for comparison) |
@@ -161,10 +217,12 @@ The result is a single `build\Release\ElmujaFGen.exe` (static CRT, no DLLs next 
 
 ## Logs and benchmark
 
-- `logs\elmujafgen.log` — events, errors, and a `summary` line every 10 s (FPS, latency, GPU time).
+- `logs\elmujafgen.log` — events, errors, and a `summary` line every 10 s (FPS, mode, latency, pacing,
+  GPU time).
 - `logs\capture_*.csv` — one row per presented frame: `present_id`, `present_ms`, `kind`
   (`real` / `gen` / `repeat`), `t`, `frame_id`, `new_frame`, `capture_ms`, `arrival_ms`, `display_ms`,
-  `added_latency_ms`, `gpu_done_ms`. Times are in ms from the session start.
+  `added_latency_ms` (display − game moment), `gpu_done_ms`, `content_ms` (the game moment the frame shows,
+  on the even timeline). Times are in ms from the session start.
 - `logs\gpu_*.csv` — GPU timestamps (D3D11 timestamp queries) per presented frame: `pyramid_ms`
   (luma pyramid of a new game frame), `flow_ms` (optical flow A→B and B→A), `frame_ms` (interpolation,
   blend or copy), `ui_ms` (stats panel), `total_ms`.
@@ -182,10 +240,13 @@ The result is a single `build\Release\ElmujaFGen.exe` (static CRT, no DLLs next 
   instead of a garbled image.
 - **Optical flow runs on the same GPU queue as the game** (~1.3 ms per generated frame at 1080p).
   The NVIDIA Optical Flow hardware engine (separate from the 3D queue) is planned as an alternative path.
-- **x2 only for games up to ~1/1.8 of the refresh rate**; faster games are shown 1:1 (fractional
-  generation is stage 5).
-- **Fixed refresh pacing.** Frames are shown for whole refresh periods: at 30 FPS on 75 Hz generated and
-  real frames alternate as 1-1-1-2 refreshes. VRR / G-Sync is stage 5.
+- **x2 / x3 at a fixed refresh rate are even only when N × game FPS equals the refresh rate**; otherwise
+  frames alternate between one and two refreshes (1-1-1-2). Auto is even at any FPS but costs about half a
+  game frame interval more latency than x2.
+- **Auto right after start** presents a frame slightly earlier than needed and adapts: if a frame misses its
+  refresh, one refresh is skipped (a short hitch) and the margin grows.
+- **VRR is experimental** and has not been tested on a VRR monitor yet; it most likely needs G-Sync / FreeSync
+  enabled for windowed applications. Auto doesn't use it.
 - **Busy GPU.** When the game keeps the GPU at 100%, our tiny GPU work has to wait for the game's work
   (~2.6 ms in Cyberpunk 2077 with ray tracing instead of ~0.1 ms), and some frames reach the screen one
   refresh later. ElmujaFGen raises its own GPU scheduling priority to reduce this.
@@ -212,7 +273,8 @@ src/
   render/Interpolator.*     generated frame: interpolation by flow (or blend)
   render/GpuProfiler.*      per-stage GPU timestamps
   render/FrameDump.*        diagnostics: frame to PNG
-  pipeline/Session.*        render thread: capture → generation and pacing → output → latency → CSV
+  pipeline/Session.*        render thread: capture → even game timeline → x2/x3/Auto pacing → output →
+                            latency and pacing → CSV
   tools/TestScene.*         test "game" for checks without a game
   tools/FlowTest.*          interpolation quality test with a reference frame (--flow-test)
 shaders/

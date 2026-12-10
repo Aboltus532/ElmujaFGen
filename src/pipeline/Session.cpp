@@ -17,6 +17,7 @@
 #include <objbase.h>
 
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <format>
 #include <memory>
@@ -28,16 +29,13 @@ namespace {
 // раз в столько мс — чтобы жила панель статистики и вовремя прятался оверлей
 constexpr double kIdleRepeatMs = 100.0;
 
-// x2 включается, только если между кадрами игры помещается промежуточный: интервал не короче
-// kGenMinPeriods периодов монитора. Игра 50 FPS на 75 Гц дала бы 100 кадров/с — больше, чем монитор
-// покажет. Дробная генерация (например, 3 кадра на 2 кадра игры) — на этапе 5.
-constexpr double kGenMinPeriods = 1.8;
-// …и не длиннее kGenMaxIntervalMs: дольше — это пауза, загрузка или подвисание игры,
-// смешивать кадры с такой разницей бессмысленно
+// x2/x3 включаются, только если между кадрами игры помещаются все промежуточные: интервал игры не короче
+// (N − kGenRoomMargin) периодов монитора. Игра 50 FPS на 75 Гц при x2 дала бы 100 кадров/с — больше,
+// чем монитор покажет. Если x3 не помещается, а x2 — да, выводим x2. Режим Auto ограничения не имеет.
+constexpr double kGenRoomMargin = 0.2;
+// Интервал между кадрами игры длиннее этого — пауза, загрузка или подвисание игры:
+// интерполировать между такими кадрами бессмысленно, шкала времени кадров начинается заново
 constexpr double kGenMaxIntervalMs = 100.0;
-// Сглаживание интервала между кадрами игры (экспоненциальное среднее): DWM отдаёт кадры по vblank,
-// и у игры 28 FPS на 75 Гц интервалы скачут 26.7 / 40 мс
-constexpr double kIntervalSmoothing = 0.3;
 // Запас вывода: сколько периодов монитора приходится на один выводимый кадр. Меньше этого (1.1, а не 1.25:
 // при игре ровно 30 FPS x2 даёт 1.25 периода на кадр — запас есть, а граница резала кадры через раз) —
 // вывод почти на каждом vblank, и лишний кадр в очереди сам уже не рассосётся (см. queueBusy).
@@ -48,6 +46,34 @@ constexpr double kMinSlackPeriods = 1.1;
 constexpr double kMinSkipIntervalMs = 500.0;
 // В обычной (не самопроверочной) сессии — строка со сводкой в лог раз в столько секунд
 constexpr int kLogSummaryEverySec = 10;
+
+// Auto: показываем момент игры «сейчас − задержка». Задержка = интервал игры + насколько кадр игры
+// приходит к нам позже своей метки + этот запас: тогда к каждому обновлению экрана оба соседних кадра
+// игры уже у нас, и интерполяция идёт без остановок.
+constexpr double kAutoMarginMs = 2.0;
+// Auto: Present — за autoLeadMs до следующего обновления монитора, а не сразу после прошлого: кадр
+// успевает на это обновление, а задержка на ~полпериода меньше. Опоздал кадр (видно по статистике DXGI) —
+// запас сразу +1.5 мс, и ниже «опоздавшего» значения + 0.5 мс он больше не опускается (этот порог
+// забывается на 0.25 мс за 10 с без опозданий); секунда без опозданий — запас −0.5 мс до порога.
+// Так опоздания не повторяются каждые несколько секунд, а запас подстраивается под нагрузку игры.
+constexpr double kAutoStartLeadMs = 6.0;
+constexpr double kAutoMinLeadMs = 4.0;
+// Auto: T ближе к 0 или 1, чем это, — показываем сам кадр игры (интерполяция ничего не добавит)
+constexpr float kAutoSnapT = 0.02f;
+// Сколько кадров игры держит рендер-поток. Auto в момент прихода нового кадра ещё показывает
+// промежуток между двумя предыдущими — нужны три. x2/x3 обходятся двумя последними.
+constexpr size_t kHeldFrames = 3;
+
+// Шкала времени кадров игры: период — по последним kClockHistory кадрам, фаза — с поправкой kClockPhaseGain
+constexpr size_t kClockHistory = 24;
+constexpr double kClockPhaseGain = 0.1;
+constexpr double kClockMaxError = 0.6;  // ошибка больше этой доли периода (и больше периода монитора) — выброс
+
+// VRR: работает ли он, видно по самому монитору — обновления экрана (vblank по статистике DXGI) идут
+// не строго через период, а когда приходят наши кадры. Обновление длиннее периода больше чем на эту
+// долю — «переменное»; таких больше kVrrActiveShare — VRR работает.
+constexpr double kVrrVariableFraction = 0.1;
+constexpr double kVrrActiveShare = 0.3;
 
 enum class PresentKind { Real, Generated, Repeat };
 
@@ -76,10 +102,141 @@ double QueryRefreshPeriodMs(HMONITOR monitor) {
     return 1000.0 / 60.0;
 }
 
+// Ровная шкала времени кадров игры.
+// Метка DWM (captureQpc) привязана к vblank: у игры 28 FPS на 75 Гц интервалы скачут 26.7 / 40 мс вместо
+// ровных 35.7. Показывать кадры «по меткам» — значит повторить эти рывки. Поэтому время кадра оцениваем,
+// как фазовая автоподстройка частоты: период — по размаху последних kClockHistory кадров, время кадра —
+// прошлое время + период с небольшой поправкой к метке.
+// Потерянный кадр (DWM показывает не больше кадра игры за обновление экрана) учитывается как два шага
+// шкалы, но только когда интервал явно длиннее среднего: метки, привязанные к vblank, «подходят» и под
+// период, равный периоду монитора, с потерями через раз — так 37.5 FPS на 75 Гц выглядели как 75 FPS.
+// Средний интервал между полученными кадрами на период монитора не «защёлкивается».
+// Пауза игры начинает шкалу заново; подвисание или смена темпа — тоже, но с прежним периодом, пока
+// новый не уточнится (иначе Auto на несколько кадров останавливал бы интерполяцию).
+class FrameClock {
+public:
+    explicit FrameClock(double refreshQpc) : refresh_(refreshQpc) {}
+
+    // Время кадра на ровной шкале (QPC)
+    int64_t OnFrame(int64_t captureQpc, int64_t maxGapQpc) {
+        const double q = double(captureQpc);
+        const double dt = q - lastRaw_;
+        lastRaw_ = q;
+        if (started_ && (dt <= 0.0 || dt > double(maxGapQpc))) return Restart(q, false);  // пауза
+        if (!started_) return Restart(q, false);
+        raw_.push_back(dt);
+        if (raw_.size() > kClockHistory) raw_.pop_front();
+
+        const double p = Period();
+        if (p <= 0.0) {  // второй кадр после старта
+            ++k_;
+            s_ = q;
+            Push(q);
+            return captureQpc;
+        }
+        // Потерянные кадры. При игре быстрее 2/3 частоты монитора интервалы и так скачут на целый период
+        // монитора (13.3 / 26.7 мс при 50 FPS на 75 Гц) — там потери не угадываем.
+        double steps = 1.0;
+        const double rx = MeanInterval();
+        if (raw_.size() >= 6 && rx > 1.5 * refresh_) {
+            if (dt > 2.6 * rx)
+                steps = 3.0;
+            else if (dt > 1.75 * rx)
+                steps = 2.0;
+        }
+        const double pred = s_ + steps * p;
+        const double err = q - pred;
+        // Метки привязаны к vblank, поэтому ошибка до периода монитора — нормальна (60 FPS на 75 Гц)
+        if (std::abs(err) > std::max(kClockMaxError * p, refresh_)) {
+            // Единичный выброс (сбой метки) — держим ровный ход;
+            // второй подряд — подвисание или новый темп игры, начинаем шкалу заново.
+            // В период выброс входит: без длинных интервалов период занижался (60 FPS на 75 Гц — это
+            // 13.3 мс ×3 и 26.7 мс ×1; без 26.7 выходило 13.3, то есть «75 FPS»)
+            if (++outliers_ >= 2) return Restart(q, true);
+            k_ += int64_t(steps);
+            s_ = pred;
+            Push(q);
+            return int64_t(std::llround(s_));
+        }
+        outliers_ = 0;
+        k_ += int64_t(steps);
+        if (steps > 1.0) skips_ += int(steps) - 1;
+        s_ = pred + err * kClockPhaseGain;
+        Push(q);
+        return int64_t(std::llround(s_));
+    }
+
+    // Период кадров игры, мс (0 — ещё неизвестен)
+    double PeriodMs() const {
+        const double p = Period();
+        return p > 0.0 && (points_.size() >= 3 || prior_ > 0.0) ? QpcToMs(int64_t(p)) : 0.0;
+    }
+    // Для диагностики: сколько раз шкала начиналась заново и сколько потерянных кадров учтено
+    int TakeRestarts() { return std::exchange(restarts_, 0); }
+    int TakeSkips() { return std::exchange(skips_, 0); }
+
+private:
+    double Period() const {
+        if (points_.size() < 4 && prior_ > 0.0) return prior_;
+        if (points_.size() < 2) return 0.0;
+        const Point& a = points_.front();
+        const Point& b = points_.back();
+        return b.k > a.k ? (b.q - a.q) / double(b.k - a.k) : 0.0;
+    }
+    double MeanInterval() const {
+        double sum = 0.0;
+        for (double v : raw_) sum += v;
+        return raw_.empty() ? 0.0 : sum / double(raw_.size());
+    }
+    int64_t Restart(double q, bool keepPeriod) {
+        // Прежний период — только если он сам успел уточниться (иначе при новом темпе игры шкала
+        // начиналась бы заново раз за разом со старым периодом)
+        prior_ = keepPeriod && points_.size() >= 4 ? Period() : 0.0;
+        points_.clear();
+        raw_.clear();
+        started_ = true;
+        outliers_ = 0;
+        k_ = 0;
+        s_ = q;
+        ++restarts_;
+        Push(q);
+        return int64_t(q);
+    }
+    void Push(double q) {
+        points_.push_back({k_, q});
+        if (points_.size() > kClockHistory) points_.pop_front();
+    }
+
+    struct Point {
+        int64_t k;  // номер кадра на шкале (с учётом потерянных)
+        double q;   // метка DWM
+    };
+    double refresh_;  // период монитора, тики QPC
+    std::deque<Point> points_;
+    std::deque<double> raw_;  // настоящие интервалы между метками
+    double prior_ = 0.0;      // прежний период после перезапуска шкалы
+    bool started_ = false;
+    int outliers_ = 0;
+    int restarts_ = 0, skips_ = 0;
+    int64_t k_ = 0;
+    double s_ = 0, lastRaw_ = 0;
+};
+
 // Кадр игры, который рендер-поток держит у себя (слот кольца закреплён до Release)
 struct HeldFrame {
     int slot = -1;
     FrameMeta meta;
+    int64_t time = 0;  // время кадра на ровной шкале (FrameClock), QPC
+};
+
+// Что вывести в этот раз
+struct OutputPlan {
+    PresentKind kind = PresentKind::Repeat;
+    size_t a = 0, b = 0;     // индексы в истории кадров: промежуточный — между a и b; кадр игры — b
+    float t = 1.0f;          // положение промежуточного кадра между a и b
+    int64_t contentQpc = 0;  // какой момент игры показывает кадр (на ровной шкале)
+    int step = 0;            // x2/x3: номер кадра в паре (1 — первый промежуточный, N — сам кадр игры)
+    bool idle = false;       // повтор без новых кадров игры (пауза) — не учитывается в задержке и плавности
 };
 
 // Один вызов Present, для которого ждём, когда он реально появится на экране
@@ -89,7 +246,10 @@ struct PendingPresent {
     PresentKind kind = PresentKind::Real;
     float t = 1.0f;          // для промежуточного кадра — положение между кадрами игры
     FrameMeta frame;         // новейший кадр игры, участвовавший в выводе
-    bool newFrame = false;   // настоящий кадр игры показан впервые (по ним считаем задержку)
+    bool newFrame = false;   // кадр игры показан впервые
+    bool idle = false;       // повтор во время паузы игры
+    bool tear = false;       // Present без ожидания vblank (VRR)
+    int64_t contentQpc = 0;  // какой момент игры на этом кадре
     int64_t displayQpc = 0;  // когда появился на экране (из статистики DXGI), 0 — пока неизвестно
     int64_t gpuDoneQpc = 0;  // когда видеокарта закончила нашу работу над кадром (только с --diag-gpu)
 };
@@ -101,12 +261,23 @@ struct StatsWindow {
     uint64_t duplicatesAtStart = 0;
     int presents = 0;
     int generated = 0;   // промежуточных кадров
-    int superseded = 0;  // настоящих кадров, которые не успели показать (следующий пришёл раньше)
+    int superseded = 0;  // кадров пары (x2/x3), которые не успели показать: пришёл следующий кадр игры
     int skippedGen = 0;  // промежуточных, пропущенных, чтобы не копилась очередь вывода
-    int dropped = 0;     // настоящих кадров, не выведенных по той же причине (режим 1:1, игра ≥ 60 FPS)
-    double sumCapture = 0, sumWait = 0, sumDisplay = 0;
+    int dropped = 0;     // кадров игры, не выведенных по той же причине (режим 1:1, игра ≥ 60 FPS)
+    int autoHolds = 0;   // Auto: обновлений экрана, когда следующий кадр игры ещё не пришёл
+    int autoSkipped = 0;  // Auto: обновлений экрана без нашего кадра (swap chain был занят)
+    // Задержка: опоздание кадров игры к нам (по ровной шкале) и, по выведенным кадрам,
+    // момент игры → Present → экран
+    double sumLag = 0;
+    int lagSamples = 0;
+    double sumUntilPresent = 0, sumDisplay = 0;
     int latSamples = 0;
     int measuredSamples = 0;
+    // Плавность: соседние показанные кадры
+    double sumPacing = 0;
+    int pacingSamples = 0;
+    // VRR: обновления монитора — сколько всего и сколько «переменных» (длиннее периода)
+    int refreshSamples = 0, refreshVariable = 0;
     double sumGpuFrame = 0, sumGpuUi = 0;  // GPU-таймстемпы: наша работа над кадром и панель статистики
     int gpuProfSamples = 0;
     double sumGpuGen = 0;  // то же только для промежуточных кадров (пирамида + поток + интерполяция)
@@ -159,6 +330,7 @@ bool Session::Start(const SessionConfig& cfg, std::string* error) {
     visible_ = true;
     showStats_ = cfg.showStats;
     genMode_ = cfg.genMode;
+    vrr_ = cfg.vrr;
     mirror_ = -1;
 
     std::promise<std::string> promise;
@@ -240,7 +412,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             const std::string stamp = TimestampForFile();
             const auto file = cfg.logDir / std::format("capture_{}.csv", stamp);
             if (csv.Open(file, "present_id,present_ms,kind,t,frame_id,new_frame,capture_ms,arrival_ms,display_ms,"
-                               "added_latency_ms,gpu_done_ms"))
+                               "added_latency_ms,gpu_done_ms,content_ms"))
                 Log::Info("CSV log: {}", ToUtf8(file.wstring()));
             else
                 Log::Warn("Failed to open CSV log {}", ToUtf8(file.wstring()));
@@ -272,31 +444,58 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         stats_.clickThrough = overlay.ClickThroughActive();
         stats_.method = flowOk ? "optical flow" : "blend";
     }
-    Log::Info("Session started: monitor {:.2f} Hz ({:.3f} ms), generation {}, generated frame: {}", 1000.0 / periodMs,
-              periodMs, cfg.genMode >= 2 ? "x2" : "off", flowOk ? "optical flow" : "blend");
+    Log::Info("Session started: monitor {:.2f} Hz ({:.3f} ms), generation {}, generated frame: {}, VRR: {}",
+              1000.0 / periodMs, periodMs, GenModeName(cfg.genMode), flowOk ? "optical flow" : "blend",
+              !cfg.vrr ? "off" : gpu.tearingSupported ? "on" : "requested, but the driver does not allow tearing");
     running_ = true;
     initResult.set_value({});  // успех — главный поток может продолжать
 
     // ---------------- Цикл вывода ----------------
-    HeldFrame prev, cur;     // два последних кадра игры: промежуточный кадр строится между ними
-    bool curShown = false;   // cur уже показан как настоящий кадр
-    int64_t realDueQpc = 0;  // когда показать cur после промежуточного кадра; 0 — не запланирован
-    double intervalMs = 0;   // сглаженный интервал между кадрами игры (0 — неизвестен: пауза или начало)
-    std::string genNote;     // почему генерация сейчас не работает (для панели)
+    std::deque<HeldFrame> hist;  // последние кадры игры (до kHeldFrames), новейший — в конце
+    FrameClock clock{double(periodQpc)};
+    uint64_t lastShownId = 0;    // последний кадр игры, показанный как есть (для newFrame)
+    std::string genNote;         // почему генерация сейчас не работает (для панели)
+    int genFactor = 1;           // x2/x3: сколько кадров на кадр игры выводим сейчас
+    // x2/x3: расписание кадров текущей пары. Кадр k (1..stepN) показывается в stepBase + (k − 1) · I / N
+    int stepN = 1, stepNext = 0;  // stepNext = 0 — ничего не запланировано
+    int64_t stepBase = 0;
+    double stepIntervalMs = 0;
+    // Auto
+    double autoDelayMs = 0;      // момент игры на экране = момент обновления − autoDelayMs
+    double lagMaxMs = 0;         // насколько кадр игры приходит позже своего момента на шкале (максимум за ~1 с)
+    std::deque<double> recentLags;
+    int64_t autoSinceQpc = 0;    // когда включился Auto (первые секунды — прогрев, опоздания не в счёт)
+    double autoLeadMs = std::min(kAutoStartLeadMs, periodMs - 2.0);  // за сколько до обновления делаем Present
+    double autoLeadFloorMs = kAutoMinLeadMs;  // ниже этого запас не опускается (было опоздание)
+    int64_t lastAutoMissQpc = 0;
+    int lastMode = 0;
     std::deque<PendingPresent> pending;
     StatsWindow win;
     win.start = sessionStart;
     bool shown = false;
     bool warnedTimestamps = false;
     bool warnedFrameStats = false;
+    bool warnedVBlank = false;
     bool dumped = false;
     // Пирамиды яркости (их две у OpticalFlow): номер кадра игры в каждой; ~0 — пусто
     uint64_t pyrFrame[2] = {~0ull, ~0ull};
+    // Для какой пары кадров (A, B) сейчас посчитан поток — его хватает на все промежуточные кадры пары
+    uint64_t flowPair[2] = {~0ull, ~0ull};
     UINT displayedCount = 0;    // номер последнего Present, который уже на экране (по статистике DXGI)
     bool displayedKnown = false;
-    int64_t lastSkipQpc = 0;  // когда последний раз пропускали кадр ради очереди
+    int64_t lastSkipQpc = 0;   // когда последний раз пропускали кадр ради очереди
+    int64_t lastPresentQpc = 0;
+    int vrrState = -1;
+    UINT lastSyncCount = 0;  // прошлый vblank из статистики DXGI (для проверки VRR)
+    int64_t lastSyncQpc = 0;
+    // Плавность: прошлый показанный кадр с известным временем показа
+    struct {
+        bool valid = false;
+        UINT presentId = 0;
+        int64_t displayQpc = 0, contentQpc = 0;
+    } lastShown;
 
-    // Высокоточный таймер: показать настоящий кадр через половину интервала (обычный таймаут
+    // Высокоточный таймер: показать кадр пары в нужный момент (обычный таймаут
     // ожидания в Windows шагает по 15.6 мс — слишком грубо)
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
@@ -315,7 +514,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         Log::Info("GPU diagnostics: {}", gpuFenceEvent ? "on" : "unavailable (no ID3D11Fence)");
     }
 
-    // Завершить учёт одного Present: задержка в статистику и строка в CSV
+    // Завершить учёт одного Present: задержка и плавность в статистику, строка в CSV
     auto finishPresent = [&](const PendingPresent& pp) {
         const bool measured = pp.displayQpc != 0;
         // Если DXGI не сказал, когда кадр показан, считаем, что на следующем vblank
@@ -325,39 +524,51 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             win.sumGpu += QpcToMs(pp.gpuDoneQpc - pp.presentQpc);
             ++win.gpuSamples;
         }
-        // Задержку считаем по настоящим кадрам игры: на сколько позже, чем без ElmujaFGen,
-        // кадр появился на экране. При x2 сюда входит и половина интервала, на которую мы
-        // придерживаем кадр ради промежуточного.
-        if (pp.newFrame && pp.frame.captureQpc > 0) {
-            const double cap = QpcToMs(pp.frame.arrivalQpc - pp.frame.captureQpc);
-            const double wait = QpcToMs(pp.presentQpc - pp.frame.arrivalQpc);
-            const double disp = QpcToMs(displayQpc - pp.presentQpc);
+        // Задержка: на сколько позже момент игры появился на экране, чем появился бы без ElmujaFGen.
+        // Считаем по каждому выведенному кадру — и настоящему, и промежуточному (у него момент игры
+        // между двумя кадрами). При x2 сюда входит половина интервала, на которую придерживается кадр игры.
+        if (pp.contentQpc && !pp.idle && pp.kind != PresentKind::Repeat) {
+            const double untilPresent = QpcToMs(pp.presentQpc - pp.contentQpc);
             // У WGC метка может быть чуть в будущем (момент vblank, на котором DWM покажет кадр) —
             // это нормально; бессмысленными считаем только совсем дикие значения
-            if (cap < -100.0 || cap > 1000.0) {
+            if (untilPresent < -100.0 || untilPresent > 1000.0) {
                 if (!warnedTimestamps)
-                    Log::Warn("Odd frame timestamp (capture → thread {:.1f} ms) — not counted in latency", cap);
+                    Log::Warn("Odd frame timestamp (game moment → Present {:.1f} ms) — not counted in latency",
+                              untilPresent);
                 warnedTimestamps = true;
             } else {
-                win.sumCapture += cap;
-                win.sumWait += wait;
-                win.sumDisplay += disp;
+                win.sumUntilPresent += untilPresent;
+                win.sumDisplay += QpcToMs(displayQpc - pp.presentQpc);
                 ++win.latSamples;
                 if (measured) ++win.measuredSamples;
             }
+        }
+        // Плавность: насколько шаг времени показа отличается от шага времени игры между соседними кадрами
+        if (measured && !pp.idle && pp.contentQpc) {
+            if (lastShown.valid && pp.presentId == lastShown.presentId + 1) {
+                const double dd = QpcToMs(pp.displayQpc - lastShown.displayQpc);
+                const double dc = QpcToMs(pp.contentQpc - lastShown.contentQpc);
+                if (dd > 0.0 && dd < 200.0) {
+                    win.sumPacing += std::abs(dd - dc);
+                    ++win.pacingSamples;
+                }
+            }
+            lastShown = {true, pp.presentId, pp.displayQpc, pp.contentQpc};
+        } else {
+            lastShown.valid = false;
         }
 
         if (csv.IsOpen()) {
             auto rel = [&](int64_t qpc) { return QpcToMs(qpc - sessionStart); };
             csv.WriteLine(std::format(
-                "{},{:.3f},{},{:.3f},{},{},{:.3f},{:.3f},{},{},{}", pp.presentId, rel(pp.presentQpc),
+                "{},{:.3f},{},{:.3f},{},{},{:.3f},{:.3f},{},{},{},{}", pp.presentId, rel(pp.presentQpc),
                 KindName(pp.kind), pp.t, pp.frame.frameId, pp.newFrame ? 1 : 0,
                 pp.frame.captureQpc ? rel(pp.frame.captureQpc) : 0.0,
                 pp.frame.arrivalQpc ? rel(pp.frame.arrivalQpc) : 0.0,
                 measured ? std::format("{:.3f}", rel(pp.displayQpc)) : std::string(),
-                pp.newFrame && pp.frame.captureQpc ? std::format("{:.3f}", QpcToMs(displayQpc - pp.frame.captureQpc))
-                                                   : std::string(),
-                pp.gpuDoneQpc ? std::format("{:.3f}", rel(pp.gpuDoneQpc)) : std::string()));
+                pp.contentQpc && !pp.idle ? std::format("{:.3f}", QpcToMs(displayQpc - pp.contentQpc)) : std::string(),
+                pp.gpuDoneQpc ? std::format("{:.3f}", rel(pp.gpuDoneQpc)) : std::string(),
+                pp.contentQpc ? std::format("{:.3f}", rel(pp.contentQpc)) : std::string()));
         }
     };
 
@@ -367,7 +578,8 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         while (profiler.Poll(&r)) {
             const auto kind = PresentKind(r.tag & 3);
             const uint64_t presentId = r.tag >> 2;
-            // Стадии: 0 — пирамида, 1 — поток, 2 — сам кадр (интерполяция, смешивание или копия), 3 — панель
+            // Стадии: 0 — маска HUD и пирамида нового кадра, 1 — поток, 2 — сам кадр
+            // (интерполяция, смешивание или копия), 3 — панель
             const float ours = r.ms[0] + r.ms[1] + r.ms[2];
             win.sumGpuFrame += ours;
             win.sumGpuUi += r.ms[3];
@@ -384,7 +596,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
 
     // Счётчики с начала сессии (для сводки в логе)
     struct {
-        int skippedGen = 0, dropped = 0;
+        int skippedGen = 0, dropped = 0, autoHolds = 0;
     } totals;
     int publishCount = 0;
 
@@ -396,22 +608,49 @@ void Session::RenderThread(std::promise<std::string> initResult) {
 
         const uint64_t published = ring.PublishedCount();
         const uint64_t duplicates = dedup.Duplicates();
+        const int mode = genMode_.load();
         StatsSnapshot s = GetStats();
         s.captureFps = double(published - win.publishedAtStart) * 1000.0 / elapsedMs;
         s.outputFps = win.presents * 1000.0 / elapsedMs;
         s.generatedFps = win.generated * 1000.0 / elapsedMs;
         s.duplicatesPerSec = double(duplicates - win.duplicatesAtStart) * 1000.0 / elapsedMs;
         s.dedupOn = dedup.Enabled();
-        s.genMode = genMode_.load();
+        s.genMode = mode;
+        s.genFactor = mode == kGenAuto ? 0 : genFactor;
         s.genNote = genNote;
         s.latCaptureMs = s.latWaitMs = s.latDisplayMs = s.addedLatencyMs = 0;
+        if (win.lagSamples > 0) s.latCaptureMs = win.sumLag / win.lagSamples;
         if (win.latSamples > 0) {
-            s.latCaptureMs = win.sumCapture / win.latSamples;
-            s.latWaitMs = win.sumWait / win.latSamples;
+            // «Ожидание» — от прихода кадра к нам до Present (включая придержку кадра ради промежуточных)
+            s.latWaitMs = win.sumUntilPresent / win.latSamples - s.latCaptureMs;
             s.latDisplayMs = win.sumDisplay / win.latSamples;
             s.addedLatencyMs = s.latCaptureMs + s.latWaitMs + s.latDisplayMs;
             s.displayMeasured = win.measuredSamples * 2 >= win.latSamples;
         }
+        s.pacingSamples = win.pacingSamples;
+        s.pacingErrMs = win.pacingSamples > 0 ? win.sumPacing / win.pacingSamples : 0.0;
+        s.autoDelayMs = mode == kGenAuto ? autoDelayMs : 0.0;
+        if (mode == kGenAuto && win.autoSkipped == 0) {  // секунда без опозданий
+            if (QpcToMs(now - lastAutoMissQpc) > 10000.0) {
+                autoLeadFloorMs = std::max(kAutoMinLeadMs, autoLeadFloorMs - 0.25);
+                lastAutoMissQpc = now;  // следующее снижение порога — ещё через 10 с
+            }
+            autoLeadMs = std::max(autoLeadFloorMs, autoLeadMs - 0.5);
+        }
+        s.autoHoldsPerSec = win.autoHolds * 1000.0 / elapsedMs;
+        s.vrrRequested = vrr_.load();
+        s.vrrOn = s.vrrRequested && gpu.tearingSupported;
+        // VRR работает — обновления монитора идут не строго через период, а под наши кадры. Судим, только
+        // когда мы выводим заметно реже частоты монитора: иначе и с VRR обновления шли бы через период.
+        if (s.vrrOn && mode != kGenAuto && win.refreshSamples >= 20) {
+            const double variableShare = double(win.refreshVariable) / win.refreshSamples;
+            if (variableShare > kVrrActiveShare)
+                vrrState = 1;
+            else if (s.outputFps < s.refreshHz * 0.9)
+                vrrState = 0;
+        }
+        if (!s.vrrOn) vrrState = -1;
+        s.vrrState = vrrState;
         if (win.gpuProfSamples > 0) {
             s.gpuFrameMs = win.sumGpuFrame / win.gpuProfSamples;
             s.gpuUiMs = win.sumGpuUi / win.gpuProfSamples;
@@ -425,20 +664,31 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         }
         if (cfg.selfTest)
             Log::Info("diag: game {:.1f} FPS, output {:.1f} FPS (generated {:.1f}, skipped {}, "
-                      "real dropped {}, real superseded {}), duplicates dropped {:.1f}/s, max wait {:.1f} ms, "
+                      "real dropped {}, superseded {}, auto holds {}, auto skipped {}, auto lead {:.1f} ms, "
+                      "clock restarts {}, lost frames {}), "
+                      "duplicates dropped {:.1f}/s, "
+                      "latency {:.1f} ms (to screen {:.1f}), pacing {:.2f} ms ({} samples), variable refreshes {}/{}, "
+                      "max wait {:.1f} ms, "
                       "GPU per generated frame {:.3f} ms",
                       s.captureFps, s.outputFps, s.generatedFps, win.skippedGen, win.dropped, win.superseded,
-                      s.duplicatesPerSec, win.maxWaitMs, s.gpuGenMs);
+                      win.autoHolds, win.autoSkipped, autoLeadMs, clock.TakeRestarts(), clock.TakeSkips(),
+                      s.duplicatesPerSec, s.addedLatencyMs, s.latDisplayMs,
+                      s.pacingErrMs, win.pacingSamples, win.refreshVariable, win.refreshSamples, win.maxWaitMs,
+                      s.gpuGenMs);
         // В обычной сессии — короткая сводка раз в kLogSummaryEverySec секунд: по логу видно,
         // как шла игра, без разбора CSV
         totals.skippedGen += win.skippedGen;
         totals.dropped += win.dropped;
+        totals.autoHolds += win.autoHolds;
         if (!cfg.selfTest && ++publishCount % kLogSummaryEverySec == 0)
-            Log::Info("summary: game {:.1f} FPS, output {:.1f} FPS, generated {:.1f}/s, latency {:.1f} ms "
-                      "(wait {:.1f} + to screen {:.1f}), GPU per generated frame {:.2f} ms, duplicates {:.1f}/s | since start: "
-                      "generated skipped {}, real dropped {}, scene cuts {}{}",
-                      s.captureFps, s.outputFps, s.generatedFps, s.addedLatencyMs, s.latWaitMs, s.latDisplayMs,
-                      s.gpuGenMs, s.duplicatesPerSec, totals.skippedGen, totals.dropped, s.sceneCuts,
+            Log::Info("summary: game {:.1f} FPS, output {:.1f} FPS, mode {}, generated {:.1f}/s, latency {:.1f} ms "
+                      "(wait {:.1f} + to screen {:.1f}), pacing {:.1f} ms, GPU per generated frame {:.2f} ms, "
+                      "duplicates {:.1f}/s{} | since start: generated skipped {}, real dropped {}, auto holds {}, "
+                      "scene cuts {}{}",
+                      s.captureFps, s.outputFps, GenModeName(mode), s.generatedFps, s.addedLatencyMs, s.latWaitMs,
+                      s.latDisplayMs, s.pacingErrMs, s.gpuGenMs, s.duplicatesPerSec,
+                      s.vrrOn ? (vrrState == 1 ? ", VRR active" : vrrState == 0 ? ", VRR not active" : ", VRR ?") : "",
+                      totals.skippedGen, totals.dropped, totals.autoHolds, s.sceneCuts,
                       s.genNote.empty() ? "" : " | " + s.genNote);
         if (win.gpuSamples > 0)
             Log::Info("GPU diag: our work finished {:.1f} ms after Present (average), "
@@ -451,8 +701,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
     };
 
     // Статистика DXGI говорит, на каком vblank показан последний показанный Present.
-    // Present идут не на каждый vblank, а по приходу кадров игры, поэтому точное время
-    // знаем только для того Present, о котором сообщил DXGI. Более ранние, которые не успели
+    // Точное время знаем только для того Present, о котором сообщил DXGI. Более ранние, которые не успели
     // поймать, закрываем с оценкой «показан через один период» (finishPresent).
     auto pollFrameStats = [&] {
         DXGI_FRAME_STATISTICS fs{};
@@ -466,8 +715,22 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             displayedKnown = true;
             const int64_t shownQpc = fs.SyncQPCTime.QuadPart -
                                      (int64_t(fs.SyncRefreshCount) - int64_t(fs.PresentRefreshCount)) * periodQpc;
+            // Present без ожидания vblank (VRR) DXGI относит к обновлению, во время которого он сделан, —
+            // время раньше самого Present. Такое время показа не настоящее: оставляем оценку.
             for (PendingPresent& p : pending)
-                if (p.presentId == fs.PresentCount && p.displayQpc == 0) p.displayQpc = shownQpc;
+                if (p.presentId == fs.PresentCount && p.displayQpc == 0 && !(p.tear && shownQpc < p.presentQpc))
+                    p.displayQpc = shownQpc;
+            // Длительность обновлений монитора: с VRR они «плавают» под наши кадры
+            if (lastSyncCount != 0 && fs.SyncRefreshCount > lastSyncCount) {
+                const UINT n = fs.SyncRefreshCount - lastSyncCount;
+                if (n <= 4) {
+                    const double each = QpcToMs(fs.SyncQPCTime.QuadPart - lastSyncQpc) / n;
+                    ++win.refreshSamples;
+                    if (std::abs(each - periodMs) > kVrrVariableFraction * periodMs) ++win.refreshVariable;
+                }
+            }
+            lastSyncCount = fs.SyncRefreshCount;
+            lastSyncQpc = fs.SyncQPCTime.QuadPart;
         }
         const UINT shownCount = SUCCEEDED(fsHr) ? fs.PresentCount : 0;
         while (!pending.empty() && (pending.front().displayQpc != 0 || pending.front().presentId < shownCount ||
@@ -477,34 +740,61 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         }
     };
 
-    // Пирамида яркости для кадра f (если ещё не построена). Возвращает её номер или −1.
-    // Пирамида строится один раз на кадр игры: для пары (prev, cur) новой нужна только пирамида cur.
-    auto ensurePyramid = [&](const HeldFrame& f) -> int {
+    // Пирамида яркости для кадра f (если ещё не построена), не трогая пирамиду кадра keepId.
+    // Возвращает её номер или −1. Пирамида строится один раз на кадр игры.
+    auto ensurePyramid = [&](const HeldFrame& f, uint64_t keepId) -> int {
         if (f.slot < 0) return -1;
         for (int i = 0; i < 2; ++i)
             if (pyrFrame[i] == f.meta.frameId) return i;
-        // Занимаем слот, где не лежит второй кадр пары
-        const uint64_t keep = f.meta.frameId == cur.meta.frameId ? prev.meta.frameId : cur.meta.frameId;
-        const int slot = pyrFrame[0] == keep ? 1 : 0;
+        const int slot = pyrFrame[0] == keepId ? 1 : 0;
         if (!ring.BeginRead(f.slot)) return -1;
         flow.BuildPyramid(gpu.context.Get(), ring.Srv(f.slot), slot);
         ring.EndRead(f.slot);
+        // Поток, посчитанный по старой пирамиде этого места, больше не годится
+        if (pyrFrame[slot] == flowPair[0] || pyrFrame[slot] == flowPair[1]) flowPair[0] = flowPair[1] = ~0ull;
         pyrFrame[slot] = f.meta.frameId;
         return slot;
     };
 
-    // Новый кадр игры в кольце? Тогда cur → prev, новый → cur
+    // Оптический поток для пары (a, b) в обе стороны и проверка смены сцены — один раз на пару:
+    // x3 и Auto строят по одной паре несколько промежуточных кадров
+    auto ensureFlow = [&](const HeldFrame& a, const HeldFrame& b, int* pa, int* pb) -> bool {
+        *pa = ensurePyramid(a, b.meta.frameId);
+        *pb = ensurePyramid(b, a.meta.frameId);
+        if (*pa < 0 || *pb < 0) return false;
+        if (flowPair[0] == a.meta.frameId && flowPair[1] == b.meta.frameId) return true;
+        ID3D11DeviceContext* ctx = gpu.context.Get();
+        flow.Compute(ctx, *pa, *pb, 0);
+        flow.Compute(ctx, *pb, *pa, 1);
+        flow.DetectSceneCut(ctx);  // смена сцены — интерполяция покажет ближайший кадр (решение на GPU)
+        flowPair[0] = a.meta.frameId;
+        flowPair[1] = b.meta.frameId;
+        return true;
+    };
+
+    // Следующий кадр игры из кольца (по порядку, без пропусков) — в конец истории (старейший освобождается).
+    // Вызывать, пока возвращает true: так забираются все пришедшие кадры.
     auto takeNewFrame = [&]() -> bool {
         FrameMeta meta;
-        const int slot = ring.AcquireLatest(&meta);
+        const int slot = ring.AcquireNext(hist.empty() ? 0 : hist.back().meta.frameId, &meta);
         if (slot < 0) return false;
-        if (cur.slot >= 0 && meta.frameId == cur.meta.frameId) {
-            ring.Release(slot);  // тот же кадр, что уже держим
-            return false;
+        HeldFrame f{slot, meta, clock.OnFrame(meta.captureQpc, MsToQpc(kGenMaxIntervalMs))};
+        // Насколько позже своего момента на шкале кадр оказался у нас (максимум за последние ~32 кадра:
+        // первые кадры сессии бывают со старыми метками, и «медленно забываемый» максимум держал лишнюю
+        // задержку Auto десятки секунд)
+        const double lag = QpcToMs(meta.arrivalQpc - f.time);
+        if (lag > -100.0 && lag < 1000.0) {
+            win.sumLag += lag;
+            ++win.lagSamples;
+            recentLags.push_back(lag);
+            if (recentLags.size() > 32) recentLags.pop_front();
+            lagMaxMs = *std::max_element(recentLags.begin(), recentLags.end());
         }
-        if (prev.slot >= 0) ring.Release(prev.slot);
-        prev = cur;
-        cur = {slot, meta};
+        hist.push_back(f);
+        while (hist.size() > kHeldFrames) {
+            ring.Release(hist.front().slot);
+            hist.pop_front();
+        }
         return true;
     };
 
@@ -518,6 +808,30 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         const HANDLE handles[2] = {ring.NewFrameEvent(), timer};
         WaitForMultipleObjects(2, handles, FALSE, DWORD(QpcToMs(left)) + 5);
     };
+
+    // Просто подождать до момента deadline (QPC), высокоточным таймером
+    auto sleepUntil = [&](int64_t deadline) {
+        const int64_t left = deadline - QpcNow();
+        if (left <= 0) return;
+        LARGE_INTEGER due;
+        due.QuadPart = -std::max<int64_t>(1, int64_t(QpcToMs(left) * 10000.0));
+        SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0);
+        WaitForSingleObject(timer, DWORD(QpcToMs(left)) + 5);
+    };
+
+    // Auto: дождаться следующего обновления монитора
+    auto waitVBlank = [&] {
+        HRESULT hr = E_FAIL;
+        if (gpu.output) hr = gpu.output->WaitForVBlank();
+        if (FAILED(hr)) {
+            if (!warnedVBlank) Log::Warn("WaitForVBlank: {} — Auto paces by a timer", HrToString(hr));
+            warnedVBlank = true;
+            waitFrameUntil(QpcNow() + periodQpc);
+        }
+    };
+
+    // x2/x3: момент показа кадра k пары
+    auto stepDue = [&](int k) { return stepBase + MsToQpc(stepIntervalMs * (k - 1) / stepN); };
 
     while (!stop_) {
         overlay.PumpMessages();
@@ -534,94 +848,240 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         }
 
         const int mode = genMode_.load();
+        const bool vrrOn = vrr_.load() && gpu.tearingSupported;
+        if (mode != lastMode) {
+            stepNext = 0;  // расписание пары от прошлого режима не нужно
+            genNote.clear();
+            autoDelayMs = 0;
+            autoSinceQpc = QpcNow();
+            lastMode = mode;
+        }
         // Фильтр повторов включён всегда: повторы вредят генерации (ложный интервал), WGC на
         // Windows 10 присылает их постоянно, а DDA — после каждого нашего же Present (без фильтра
         // в режиме 1:1 счётчик «Игра» показывал 63 FPS при сцене 37.5, и каждый повтор вызывал лишний Present).
         dedup.SetEnabled(true);
 
-        // 1) Ждём одно из трёх: новый кадр игры; время показать отложенный настоящий кадр;
-        //    долгую паузу без кадров (тогда повторяем последний — для панели статистики).
-        //    Новый кадр выводим сразу, как только он пришёл (см. этап 1: ожидание vblank
-        //    стоило целого периода задержки).
-        const int64_t deadline = realDueQpc ? realDueQpc : QpcNow() + MsToQpc(kIdleRepeatMs);
+        OutputPlan plan;
         bool newArrived = false;
-        while (!stop_) {
-            if (takeNewFrame()) {
-                newArrived = true;
-                break;
-            }
-            if (QpcNow() >= deadline) break;
-            waitFrameUntil(deadline);
-        }
-        if (stop_) break;
 
-        PresentKind kind = PresentKind::Repeat;
-        float t = 1.0f;
-        if (newArrived) {
-            if (realDueQpc) ++win.superseded;  // прошлый кадр так и не показали — пришёл следующий
-            realDueQpc = 0;
-            curShown = false;
-
-            const double dt = prev.slot >= 0 ? QpcToMs(cur.meta.captureQpc - prev.meta.captureQpc) : 0.0;
-            if (dt > 0.0 && dt <= kGenMaxIntervalMs)
-                intervalMs = intervalMs > 0.0 ? intervalMs + (dt - intervalMs) * kIntervalSmoothing : dt;
-            else
-                intervalMs = 0.0;
-
-            // x2: сейчас — промежуточный кадр (prev+cur)/2, а сам cur — через половину интервала.
-            // Так каждый кадр игры задерживается на полинтервала — меньше для генерации «между
-            // двумя кадрами» не бывает: второй кадр нужен до того, как показать промежуточный.
-            const bool fits = intervalMs >= kGenMinPeriods * periodMs;
-            if (mode < 2)
-                genNote.clear();
-            else if (intervalMs <= 0.0)
-                genNote = "waiting for a steady stream of game frames";
-            else if (!fits)
-                genNote = std::format("paused: game {:.0f} FPS > {:.0f} (no room at {:.0f} Hz)", 1000.0 / intervalMs,
-                                      1000.0 / (kGenMinPeriods * periodMs), 1000.0 / periodMs);
-            else
-                genNote.clear();
-            // Очередь вывода. Если прошлый Present ещё не на экране, новый кадр встанет в очередь вторым.
-            // Когда у вывода есть запас (игра 26 FPS при x2 → 52 кадра на 75 Гц), лишний кадр
-            // рассосётся сам. Когда запаса нет (x2 при 37.5 FPS или 1:1 при 75 FPS — вывод на каждом
-            // vblank), не рассосётся никогда: каждый кадр будет показываться на vblank позже
-            // (замеры: 39.7 мс вместо 26.3 на самопроверке; 26 мс вместо 13 в меню Cyberpunk).
-            // Тогда пропускаем один кадр — очередь освобождается, и дальше снова всё вовремя.
-            // (Раньше пропускали при любой занятой очереди — в Cyberpunk, где Windows часто показывает
-            // наши кадры на vblank позже, это съедало треть промежуточных кадров.)
-            pollFrameStats();
-            UINT lastCount = 0;
-            overlay.SwapChain()->GetLastPresentCount(&lastCount);
-            const bool queueBusy = displayedKnown && lastCount > displayedCount;
-            const bool wantGen = mode >= 2 && fits && dt <= kGenMaxIntervalMs;
-            const double perOutputMs = intervalMs > 0.0 ? intervalMs / (wantGen ? 2.0 : 1.0) : 1e9;
-            const bool skipAllowed = QpcToMs(QpcNow() - lastSkipQpc) >= kMinSkipIntervalMs;
-            const bool noSlack = perOutputMs < kMinSlackPeriods * periodMs && skipAllowed;
-            if (queueBusy && noSlack) lastSkipQpc = QpcNow();
-            if (wantGen && !(queueBusy && noSlack)) {
-                kind = PresentKind::Generated;
-                t = 0.5f;
-            } else if (!wantGen && queueBusy && noSlack) {
-                ++win.dropped;  // этот кадр не выводим: через период придёт следующий, а очередь освободится
+        if (mode == kGenAuto) {
+            // ---- Auto: кадр на каждое обновление монитора ----
+            // Показываем момент игры c = (сейчас − autoDelayMs): он всегда между двумя кадрами игры,
+            // которые уже пришли, и с каждым обновлением сдвигается ровно на период монитора — без
+            // рывков 1-1-1-2, при любом FPS игры. Цена — задержка около одного интервала игры.
+            waitVBlank();
+            const int64_t presentAt = QpcNow() + MsToQpc(std::max(0.0, periodMs - autoLeadMs));
+            sleepUntil(presentAt);
+            while (takeNewFrame()) newArrived = true;
+            if (hist.empty()) {
                 publishStatsIfDue();
                 continue;
-            } else {
-                kind = PresentKind::Real;
-                if (wantGen) ++win.skippedGen;
             }
-        } else if (realDueQpc && QpcNow() >= realDueQpc) {
-            kind = PresentKind::Real;
-            realDueQpc = 0;
+            // Наш прошлый кадр должен был появиться на только что прошедшем обновлении. Если ещё нет —
+            // он опоздал и покажется на следующем: этот пропускаем (иначе встанет в очередь за ним, и все
+            // кадры дальше покажутся на период позже), а Present впредь делаем раньше
+            pollFrameStats();
+            UINT queued = 0;
+            overlay.SwapChain()->GetLastPresentCount(&queued);
+            if (displayedKnown && queued > displayedCount && lastPresentQpc > 0 &&
+                QpcToMs(QpcNow() - lastPresentQpc) < 2.0 * periodMs) {
+                ++win.autoSkipped;
+                // Первые секунды Auto — прогрев шейдеров и частот видеокарты: опоздания тогда не в счёт
+                if (QpcToMs(QpcNow() - autoSinceQpc) > 3000.0) {
+                    autoLeadFloorMs = std::min(autoLeadMs + 0.5, periodMs - 2.0);
+                    autoLeadMs = std::min(autoLeadMs + 1.5, periodMs - 2.0);
+                }
+                lastAutoMissQpc = QpcNow();
+                publishStatsIfDue();
+                continue;
+            }
+            const double gameMs = clock.PeriodMs();
+            const bool streaming = gameMs > 0.0 && gameMs <= kGenMaxIntervalMs;
+            if (!streaming)
+                genNote = "waiting for a steady stream of game frames";
+            else if (gameMs < periodMs * 1.05)
+                genNote = std::format("nothing to add: game {:.0f} FPS >= monitor {:.0f} Hz", 1000.0 / gameMs,
+                                      1000.0 / periodMs);
+            else
+                genNote.clear();
+
+            if (streaming) {
+                // Задержка: интервал игры + опоздание кадров к нам + запас. Растёт сразу (иначе экран
+                // догонит игру и встанет), уменьшается медленно (0.05 мс за обновление — незаметно глазу)
+                const double target = gameMs + std::max(lagMaxMs, 0.0) + kAutoMarginMs;
+                if (autoDelayMs <= 0.0 || std::abs(target - autoDelayMs) > gameMs)
+                    autoDelayMs = target;
+                else
+                    autoDelayMs += std::clamp(target - autoDelayMs, -0.05, 0.5);
+            }
+            const int64_t c = presentAt - MsToQpc(autoDelayMs);
+            const HeldFrame& newest = hist.back();
+            if (!streaming || c >= newest.time) {
+                // Следующего кадра игры ещё нет — показываем последний (на экране — пауза, т. е. рывок)
+                plan.kind = newest.meta.frameId == lastShownId ? PresentKind::Repeat : PresentKind::Real;
+                plan.a = plan.b = hist.size() - 1;
+                plan.contentQpc = newest.time;
+                const bool stalled = !streaming || QpcToMs(c - newest.time) > std::max(2.0 * gameMs, kIdleRepeatMs);
+                if (stalled) {
+                    // Игра стоит: не выводим каждое обновление, только новый кадр и изредка повтор для панели
+                    plan.idle = plan.kind == PresentKind::Repeat;
+                    if (plan.idle && QpcToMs(QpcNow() - lastPresentQpc) < kIdleRepeatMs) {
+                        publishStatsIfDue();
+                        continue;
+                    }
+                } else if (plan.kind == PresentKind::Repeat) {
+                    ++win.autoHolds;
+                }
+            } else {
+                // Пара кадров вокруг момента c
+                size_t i = 0;
+                while (i + 1 < hist.size() && hist[i + 1].time <= c) ++i;
+                if (c < hist[0].time) {
+                    // Отстали больше, чем на три кадра (сразу после роста задержки) — показываем старейший
+                    plan.kind = hist[0].meta.frameId == lastShownId ? PresentKind::Repeat : PresentKind::Real;
+                    plan.a = plan.b = 0;
+                    plan.contentQpc = hist[0].time;
+                } else {
+                    const HeldFrame& A = hist[i];
+                    const HeldFrame& B = hist[i + 1];
+                    const double gap = QpcToMs(B.time - A.time);
+                    const float t = gap > 0.0 ? float(QpcToMs(c - A.time) / gap) : 1.0f;
+                    if (gap > kGenMaxIntervalMs || t < kAutoSnapT || t > 1.0f - kAutoSnapT) {
+                        const size_t k = t < 0.5f ? i : i + 1;
+                        plan.kind = hist[k].meta.frameId == lastShownId ? PresentKind::Repeat : PresentKind::Real;
+                        plan.a = plan.b = k;
+                        plan.contentQpc = hist[k].time;
+                    } else {
+                        plan.kind = PresentKind::Generated;
+                        plan.a = i;
+                        plan.b = i + 1;
+                        plan.t = t;
+                        plan.contentQpc = c;
+                    }
+                }
+            }
+        } else {
+            // ---- 1:1, x2, x3: по приходу кадра игры ----
+            // 1) Ждём одно из трёх: новый кадр игры; время показать следующий кадр пары;
+            //    долгую паузу без кадров (тогда повторяем последний — для панели статистики).
+            //    Новый кадр выводим сразу, как только он пришёл (см. этап 1: ожидание vblank
+            //    стоило целого периода задержки).
+            const int64_t deadline = stepNext ? stepDue(stepNext) : QpcNow() + MsToQpc(kIdleRepeatMs);
+            while (!stop_) {
+                while (takeNewFrame()) newArrived = true;  // все пришедшие; выводим по новейшему
+                if (newArrived || QpcNow() >= deadline) break;
+                waitFrameUntil(deadline);
+            }
+            if (stop_) break;
+            if (hist.empty()) {
+                publishStatsIfDue();
+                continue;
+            }
+            const size_t cur = hist.size() - 1;
+            const bool havePrev = hist.size() >= 2;
+
+            if (newArrived) {
+                if (stepNext) ++win.superseded;  // прошлая пара не досмотрена — пришёл следующий кадр
+                stepNext = 0;
+                const double intervalMs = clock.PeriodMs();
+                const double dt = havePrev ? QpcToMs(hist[cur].meta.captureQpc - hist[cur - 1].meta.captureQpc) : 0.0;
+                const bool dtOk = havePrev && dt > 0.0 && dt <= kGenMaxIntervalMs;
+
+                // Сколько кадров на кадр игры помещается: x3 → x2 → 1:1
+                const int wanted = mode == kGenX3 ? 3 : mode == kGenX2 ? 2 : 1;
+                int n = intervalMs > 0.0 ? wanted : 1;
+                while (n >= 2 && intervalMs < (n - kGenRoomMargin) * periodMs) --n;
+                genFactor = n;
+                if (wanted < 2)
+                    genNote.clear();
+                else if (intervalMs <= 0.0)
+                    genNote = "waiting for a steady stream of game frames";
+                else if (n < 2)
+                    genNote = std::format("paused: game {:.0f} FPS > {:.0f} (no room at {:.0f} Hz), try Auto",
+                                          1000.0 / intervalMs, 1000.0 / ((2 - kGenRoomMargin) * periodMs),
+                                          1000.0 / periodMs);
+                else if (n < wanted)
+                    genNote = std::format("running as x{}: game {:.0f} FPS > {:.0f} (no room for x{} at {:.0f} Hz)", n,
+                                          1000.0 / intervalMs, 1000.0 / ((wanted - kGenRoomMargin) * periodMs),
+                                          wanted, 1000.0 / periodMs);
+                else
+                    genNote.clear();
+
+                // Очередь вывода. Если прошлый Present ещё не на экране, новый кадр встанет в очередь вторым.
+                // Когда у вывода есть запас (игра 26 FPS при x2 → 52 кадра на 75 Гц), лишний кадр
+                // рассосётся сам. Когда запаса нет (x2 при 37.5 FPS или 1:1 при 75 FPS — вывод на каждом
+                // vblank), не рассосётся никогда: каждый кадр будет показываться на vblank позже
+                // (замеры: 39.7 мс вместо 26.3 на самопроверке; 26 мс вместо 13 в меню Cyberpunk).
+                // Тогда пропускаем один кадр — очередь освобождается, и дальше снова всё вовремя.
+                pollFrameStats();
+                UINT lastCount = 0;
+                overlay.SwapChain()->GetLastPresentCount(&lastCount);
+                const bool queueBusy = displayedKnown && lastCount > displayedCount;
+                const bool wantGen = n >= 2 && dtOk;
+                const double perOutputMs = intervalMs > 0.0 ? intervalMs / (wantGen ? n : 1) : 1e9;
+                const bool skipAllowed = QpcToMs(QpcNow() - lastSkipQpc) >= kMinSkipIntervalMs;
+                // С VRR кадр показывается сразу, очереди за vblank нет
+                const bool noSlack = !vrrOn && perOutputMs < kMinSlackPeriods * periodMs && skipAllowed;
+                if (queueBusy && noSlack) lastSkipQpc = QpcNow();
+                plan.a = havePrev ? cur - 1 : cur;
+                plan.b = cur;
+                if (wantGen && !(queueBusy && noSlack)) {
+                    // Первый промежуточный (T = 1/N) — сейчас, остальные и сам кадр игры — через I/N
+                    plan.kind = PresentKind::Generated;
+                    plan.t = 1.0f / float(n);
+                    plan.step = 1;
+                    stepN = n;
+                    stepIntervalMs = intervalMs;
+                } else if (!wantGen && queueBusy && noSlack) {
+                    ++win.dropped;  // этот кадр не выводим: через период придёт следующий, а очередь освободится
+                    publishStatsIfDue();
+                    continue;
+                } else {
+                    plan.kind = PresentKind::Real;
+                    if (wantGen) ++win.skippedGen;
+                }
+            } else if (stepNext && QpcNow() >= stepDue(stepNext)) {
+                plan.a = havePrev ? cur - 1 : cur;
+                plan.b = cur;
+                plan.step = stepNext;
+                if (stepNext < stepN && havePrev) {
+                    plan.kind = PresentKind::Generated;
+                    plan.t = float(stepNext) / float(stepN);
+                } else {
+                    plan.kind = PresentKind::Real;
+                }
+            } else {
+                // Пауза: повторяем последний кадр (панель статистики, видимость оверлея)
+                plan.kind = PresentKind::Repeat;
+                plan.idle = true;
+                plan.a = plan.b = cur;
+            }
+            const HeldFrame& A = hist[plan.a];
+            const HeldFrame& B = hist[plan.b];
+            plan.contentQpc = plan.kind == PresentKind::Generated
+                                  ? A.time + int64_t(double(B.time - A.time) * plan.t)
+                                  : B.time;
         }
 
         // 2) Ждём, когда swap chain готов принять кадр (обычно уже готов — в очереди 2 места).
         //    Ожидание отнимает «очко» у waitable-объекта, поэтому после него обязательно Present.
+        //    В Auto долго не ждём: занятый swap chain — значит, наш прошлый кадр ещё не показан,
+        //    и это обновление лучше пропустить, чем копить очередь.
         const int64_t waitStart = QpcNow();
-        const DWORD waitResult = WaitForSingleObjectEx(overlay.FrameLatencyWaitable(), 100, FALSE);
+        const DWORD waitResult =
+            WaitForSingleObjectEx(overlay.FrameLatencyWaitable(), mode == kGenAuto ? DWORD(periodMs / 2) : 100, FALSE);
         win.maxWaitMs = std::max(win.maxWaitMs, QpcToMs(QpcNow() - waitStart));
         if (waitResult != WAIT_OBJECT_0) {
             ++win.waitTimeouts;
-            if (kind != PresentKind::Repeat && !curShown) realDueQpc = QpcNow();  // покажем cur, как только сможем
+            if (mode == kGenAuto) {
+                ++win.autoSkipped;
+            } else if (plan.kind != PresentKind::Repeat && hist[plan.b].meta.frameId != lastShownId) {
+                // Покажем кадр игры, как только сможем
+                stepN = std::max(stepN, 1);
+                stepNext = stepN;
+                stepIntervalMs = stepN > 1 ? stepIntervalMs : 0.0;
+                stepBase = QpcNow() - MsToQpc(stepIntervalMs * (stepN - 1) / stepN);
+            }
             publishStatsIfDue();
             continue;
         }
@@ -632,59 +1092,62 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         UINT lastCount = 0;
         overlay.SwapChain()->GetLastPresentCount(&lastCount);
         bool rendered = false;
-        profiler.Begin(uint64_t(lastCount + 1) << 2 | uint64_t(kind));  // метка: номер Present и тип кадра
+        profiler.Begin(uint64_t(lastCount + 1) << 2 | uint64_t(plan.kind));  // метка: номер Present и тип кадра
 
-        // 3а) Пирамида яркости нового кадра игры (при x2): нужна этой паре кадров и следующей,
-        //     где этот кадр станет «предыдущим» — поэтому строим её даже без промежуточного кадра
-        if (flowOk && mode >= 2 && newArrived) {
-            ensurePyramid(cur);
-            // Маска HUD: какие пиксели давно не меняются (обновляется на каждый новый кадр игры)
-            if (prev.slot >= 0 && ring.BeginRead(prev.slot)) {
-                if (ring.BeginRead(cur.slot)) {
-                    flow.UpdateHudMask(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot));
-                    ring.EndRead(cur.slot);
+        // 3а) Новый кадр игры: маска HUD (какие пиксели давно не меняются) и, в x2/x3, его пирамида
+        //     яркости — она нужна этой паре кадров и следующей, где этот кадр станет «предыдущим».
+        //     В Auto пирамиду заранее не строим: в момент прихода кадра на экране ещё прошлая пара,
+        //     и её пирамиды нужны.
+        if (flowOk && mode >= kGenX2 && newArrived && hist.size() >= 2) {
+            const HeldFrame& p = hist[hist.size() - 2];
+            const HeldFrame& c = hist.back();
+            if (mode != kGenAuto) ensurePyramid(c, p.meta.frameId);
+            if (ring.BeginRead(p.slot)) {
+                if (ring.BeginRead(c.slot)) {
+                    flow.UpdateHudMask(ctx, ring.Srv(p.slot), ring.Srv(c.slot));
+                    ring.EndRead(c.slot);
                 }
-                ring.EndRead(prev.slot);
+                ring.EndRead(p.slot);
             }
         }
         profiler.Stamp(0);
 
-        // 3б) Оптический поток в обе стороны: A→B и B→A (для выбора вектора в каждой точке)
-        int pyrA = -1, pyrB = -1;
-        if (flowOk && kind == PresentKind::Generated) {
-            pyrA = ensurePyramid(prev);
-            pyrB = ensurePyramid(cur);
-            if (pyrA >= 0 && pyrB >= 0) {
-                flow.Compute(ctx, pyrA, pyrB, 0);
-                flow.Compute(ctx, pyrB, pyrA, 1);
-                flow.DetectSceneCut(ctx);  // смена сцены — интерполяция повторит кадр A (решение на GPU)
-            }
-        }
-        profiler.Stamp(1);
-
-        // 3в) Сам кадр: промежуточный (по потоку, а без него — смешиванием) или копия настоящего
-        if (kind == PresentKind::Generated) {
-            if (ring.BeginRead(prev.slot)) {
-                if (ring.BeginRead(cur.slot)) {
-                    if (pyrA >= 0 && pyrB >= 0)
-                        interp.Interpolate(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot), flow.Flow(0), flow.Flow(1),
+        // 3б) Оптический поток для пары (один раз на пару) и 3в) сам кадр: промежуточный (по потоку,
+        //     а без него — смешиванием) или копия кадра игры
+        if (plan.kind == PresentKind::Generated) {
+            const HeldFrame& A = hist[plan.a];
+            const HeldFrame& B = hist[plan.b];
+            int pyrA = -1, pyrB = -1;
+            const bool haveFlow = flowOk && ensureFlow(A, B, &pyrA, &pyrB);
+            profiler.Stamp(1);
+            if (ring.BeginRead(A.slot)) {
+                if (ring.BeginRead(B.slot)) {
+                    if (haveFlow)
+                        interp.Interpolate(ctx, ring.Srv(A.slot), ring.Srv(B.slot), flow.Flow(0), flow.Flow(1),
                                            flow.Luma(pyrA), flow.Luma(pyrB), flow.CutState(), flow.HudMask(),
-                                           flow.GridWidth(), flow.GridHeight(), t, overlay.BackBufferRtv(),
+                                           flow.GridWidth(), flow.GridHeight(), plan.t, overlay.BackBufferRtv(),
                                            overlay.Width(), overlay.Height());
                     else
-                        interp.Blend(ctx, ring.Srv(prev.slot), ring.Srv(cur.slot), t, overlay.BackBufferRtv(),
+                        interp.Blend(ctx, ring.Srv(A.slot), ring.Srv(B.slot), plan.t, overlay.BackBufferRtv(),
                                      overlay.Width(), overlay.Height());
-                    ring.EndRead(cur.slot);
+                    ring.EndRead(B.slot);
                     rendered = true;
                 }
-                ring.EndRead(prev.slot);
+                ring.EndRead(A.slot);
             }
-            if (!rendered) kind = PresentKind::Real;  // не смогли прочитать кадры — покажем настоящий
+            if (!rendered) {  // не смогли прочитать кадры — покажем кадр игры
+                plan.kind = PresentKind::Real;
+                plan.a = plan.b;
+                plan.contentQpc = B.time;
+            }
+        } else {
+            profiler.Stamp(1);
         }
         if (!rendered) {
-            if (cur.slot >= 0 && ring.BeginRead(cur.slot)) {
-                ctx->CopySubresourceRegion(overlay.BackBuffer(), 0, 0, 0, 0, ring.Texture(cur.slot), 0, nullptr);
-                ring.EndRead(cur.slot);
+            const HeldFrame& B = hist[plan.b];
+            if (ring.BeginRead(B.slot)) {
+                ctx->CopySubresourceRegion(overlay.BackBuffer(), 0, 0, 0, 0, ring.Texture(B.slot), 0, nullptr);
+                ring.EndRead(B.slot);
             } else {
                 const float black[4] = {0, 0, 0, 1};
                 ctx->ClearRenderTargetView(overlay.BackBufferRtv(), black);
@@ -693,18 +1156,21 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         profiler.Stamp(2);
 
         // Диагностика --diag-dump: один промежуточный кадр и оба его соседа — в PNG
-        if (cfg.diagDump && !dumped && kind == PresentKind::Generated && QpcToMs(QpcNow() - sessionStart) > 3000.0) {
+        if (cfg.diagDump && !dumped && plan.kind == PresentKind::Generated &&
+            QpcToMs(QpcNow() - sessionStart) > 3000.0) {
             dumped = true;
             const std::string stamp = TimestampForFile();
             const bool ok = SaveTexturePng(gpu.device.Get(), ctx, overlay.BackBuffer(),
                                            cfg.logDir / std::format("dump_{}_2_gen.png", stamp));
-            for (const auto& [frame, name] : {std::pair{prev, "1_prev"}, std::pair{cur, "3_next"}}) {
-                if (!ring.BeginRead(frame.slot)) continue;
-                SaveTexturePng(gpu.device.Get(), ctx, ring.Texture(frame.slot),
+            for (const auto& [idx, name] : {std::pair{plan.a, "1_prev"}, std::pair{plan.b, "3_next"}}) {
+                const HeldFrame& f = hist[idx];
+                if (!ring.BeginRead(f.slot)) continue;
+                SaveTexturePng(gpu.device.Get(), ctx, ring.Texture(f.slot),
                                cfg.logDir / std::format("dump_{}_{}.png", stamp, name));
-                ring.EndRead(frame.slot);
+                ring.EndRead(f.slot);
             }
-            Log::Info("Diagnostics: frames saved to logs/dump_{}_*.png{}", stamp, ok ? "" : " (with errors)");
+            Log::Info("Diagnostics: frames saved to logs/dump_{}_*.png (T = {:.2f}){}", stamp, plan.t,
+                      ok ? "" : " (with errors)");
         }
 
         // 4) Статистика поверх картинки
@@ -715,11 +1181,13 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         profiler.Stamp(3);
         profiler.End();
 
-        // 5) Present с VSync: кадр уйдёт в ближайшую композицию DWM (VRR — на этапе 5)
+        // 5) Present. Обычно — с VSync: кадр уйдёт в ближайшую композицию DWM. С VRR (x2/x3) — сразу и
+        //    без ожидания vblank: монитор с переменной частотой покажет кадр ровно в этот момент.
+        //    Интервал 1, а не 0 без VRR: с 0 на DDA при игре 75 FPS задержка росла до ~25 мс и терялись кадры.
         if (gpuFenceEvent) ctx4->Signal(gpuFence.Get(), ++gpuFenceValue);  // метка «наша работа выполнена»
         const int64_t presentQpc = QpcNow();
-        // Интервал 1, а не 0: с 0 на DDA при игре 75 FPS задержка росла до ~25 мс и терялись кадры
-        const HRESULT hr = overlay.Present(1, 0);
+        const bool tear = vrrOn && mode != kGenAuto;
+        const HRESULT hr = tear ? overlay.Present(0, DXGI_PRESENT_ALLOW_TEARING) : overlay.Present(1, 0);
         win.maxPresentMs = std::max(win.maxPresentMs, QpcToMs(QpcNow() - presentQpc));
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             Log::Error("Present: device lost: {} (reason: {})", HrToString(hr),
@@ -734,23 +1202,31 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             Log::Error("Present: {}", HrToString(hr));
             break;
         }
+        lastPresentQpc = presentQpc;
 
+        const HeldFrame& shownB = hist[plan.b];
         PendingPresent pp;
         overlay.SwapChain()->GetLastPresentCount(&pp.presentId);
         pp.presentQpc = presentQpc;
-        pp.kind = kind;
-        pp.t = t;
-        pp.frame = cur.meta;
-        pp.newFrame = kind == PresentKind::Real && cur.slot >= 0 && !curShown;
+        pp.kind = plan.kind;
+        pp.t = plan.t;
+        pp.frame = shownB.meta;
+        pp.newFrame = plan.kind == PresentKind::Real && shownB.meta.frameId != lastShownId;
+        pp.idle = plan.idle;
+        pp.tear = tear;
+        pp.contentQpc = plan.contentQpc;
         if (gpuFenceEvent && SUCCEEDED(gpuFence->SetEventOnCompletion(gpuFenceValue, gpuFenceEvent)) &&
             WaitForSingleObject(gpuFenceEvent, 100) == WAIT_OBJECT_0)
             pp.gpuDoneQpc = QpcNow();
         pending.push_back(pp);
         ++win.presents;
-        if (kind == PresentKind::Real) curShown = true;
-        if (kind == PresentKind::Generated) {
-            ++win.generated;
-            realDueQpc = presentQpc + MsToQpc(intervalMs * 0.5);  // настоящий кадр — через полинтервала
+        if (plan.kind != PresentKind::Generated) lastShownId = shownB.meta.frameId;
+        if (plan.kind == PresentKind::Generated) ++win.generated;
+        // x2/x3: следующий кадр пары
+        if (plan.step > 0) {
+            if (plan.step == 1) stepBase = presentQpc;
+            stepNext = plan.step + 1;
+            if (stepNext > stepN || plan.kind == PresentKind::Real) stepNext = 0;
         }
 
         // 6) Когда показаны прошлые Present, сколько заняла работа на GPU
@@ -761,10 +1237,10 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         publishStatsIfDue();
 
         // Самопроверка: через 2.5 с смотрим, не видит ли захват наш собственный оверлей
-        if (cfg.selfTest && mirror_ == -1 && cur.slot >= 0 && QpcToMs(QpcNow() - sessionStart) > 2500.0 &&
-            ring.BeginRead(cur.slot)) {
-            mirror_ = CheckMirror(gpu, ring.Texture(cur.slot));
-            ring.EndRead(cur.slot);
+        if (cfg.selfTest && mirror_ == -1 && QpcToMs(QpcNow() - sessionStart) > 2500.0 &&
+            ring.BeginRead(hist.back().slot)) {
+            mirror_ = CheckMirror(gpu, ring.Texture(hist.back().slot));
+            ring.EndRead(hist.back().slot);
         }
     }
 
@@ -773,8 +1249,8 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         finishPresent(pending.front());
         pending.pop_front();
     }
-    if (prev.slot >= 0) ring.Release(prev.slot);
-    if (cur.slot >= 0) ring.Release(cur.slot);
+    for (const HeldFrame& f : hist) ring.Release(f.slot);
+    hist.clear();
     if (gpuFenceEvent) CloseHandle(gpuFenceEvent);
     if (timer) CloseHandle(timer);
     capture->Stop();  // сначала захват: он пишет в кольцо через наш контекст

@@ -1,5 +1,6 @@
 #include "render/StatsOverlay.h"
 
+#include "app/Settings.h"
 #include "common/Common.h"
 #include "common/Log.h"
 
@@ -68,22 +69,38 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
                                        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
                                        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
         if (ImGui::Begin("##stats", nullptr, flags)) {
-            ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1.0f), "ElmujaFGen · stage 4 (x2: %s)", s.method.c_str());
+            ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1.0f), "ElmujaFGen · stage 5 (%s)", s.method.c_str());
             ImGui::Text("%s  %ux%u  capture %s", s.target.c_str(), s.width, s.height, s.capture.c_str());
             ImGui::Separator();
             if (s.dedupOn)
                 ImGui::Text("Game:   %5.1f FPS   (duplicates dropped %.0f/s)", s.captureFps, s.duplicatesPerSec);
             else
                 ImGui::Text("Game:   %5.1f FPS", s.captureFps);
-            ImGui::Text("Output: %5.1f FPS   (monitor %.0f Hz)", s.outputFps, s.refreshHz);
-            if (s.genMode < 2)
-                ImGui::TextDisabled("Generation: off (Ctrl+Alt+G to enable x2)");
+            ImGui::Text("Output: %5.1f FPS   (monitor %.0f Hz%s)", s.outputFps, s.refreshHz, s.vrrOn ? ", VRR" : "");
+            const char* mode = s.genMode == kGenAuto ? "Auto" : GenModeName(s.genMode);
+            if (s.genMode < kGenX2)
+                ImGui::TextDisabled("Generation: off (Ctrl+Alt+G to enable)");
             else if (!s.genNote.empty())
-                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Generation x2: %s", s.genNote.c_str());
+                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Generation %s: %s", mode, s.genNote.c_str());
             else
-                ImGui::TextColored(ImVec4(0.5f, 1, 0.5f, 1), "Generation x2: +%.1f frames/s", s.generatedFps);
-            if (s.genMode >= 2 && s.method == "optical flow")
+                ImGui::TextColored(ImVec4(0.5f, 1, 0.5f, 1), "Generation %s: +%.1f frames/s", mode, s.generatedFps);
+            if (s.genMode == kGenAuto && s.autoDelayMs > 0)
+                ImGui::TextDisabled("  shown %.1f ms behind the newest game frame, waited for the game %.0f/s",
+                                    s.autoDelayMs, s.autoHoldsPerSec);
+            if (s.genMode >= kGenX2 && s.method == "optical flow")
                 ImGui::TextDisabled("  scene cuts: %llu (frame repeated instead of interpolated)", s.sceneCuts);
+            if (s.pacingSamples > 0)
+                ImGui::Text("Pacing: %.1f ms off the game's motion  (0 = perfectly even)", s.pacingErrMs);
+            if (s.vrrRequested && !s.vrrOn)
+                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "VRR: the GPU driver does not allow tearing");
+            else if (s.vrrOn && s.genMode == kGenAuto)
+                ImGui::TextDisabled("VRR: not used in Auto (it shows a frame on every refresh)");
+            else if (s.vrrOn && s.vrrState == 1)
+                ImGui::TextColored(ImVec4(0.5f, 1, 0.5f, 1), "VRR: active (frames shown at exact times)");
+            else if (s.vrrOn && s.vrrState == 0)
+                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "VRR: not active (Windows shows the overlay at fixed refresh)");
+            else if (s.vrrOn)
+                ImGui::TextDisabled("VRR: checking...");
             // Не меньше нуля: у WGC метка кадра указывает в будущее, и сумма бывает чуть отрицательной
             ImGui::Text("Added latency: %s%.1f ms", s.displayMeasured ? "" : "~", std::max(0.0, s.addedLatencyMs));
             ImGui::TextDisabled("  capture %.1f + wait %.1f + to screen %s%.1f", s.latCaptureMs, s.latWaitMs,
@@ -92,7 +109,7 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
                         s.gpuUiMs);
             if (!s.clickThrough) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Overlay is not click-through");
             if (!s.warning.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", s.warning.c_str());
-            ImGui::TextDisabled("Ctrl+Alt+G x2 · Ctrl+Alt+O hide · Ctrl+Alt+F stop");
+            ImGui::TextDisabled("Ctrl+Alt+G on/off · Ctrl+Alt+M x2/x3/Auto · Ctrl+Alt+O hide · Ctrl+Alt+F stop");
         }
         ImGui::End();
     }

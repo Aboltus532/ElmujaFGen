@@ -72,8 +72,8 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     const float2 p = pos.xy;  // центр пикселя (x + 0.5, y + 0.5)
     const int3 pi = int3(p, 0);
 
-    // Смена сцены: интерполировать не между чем — повторяем кадр A
-    if (CutState.Load(4) != 0) return FrameA.Load(pi);
+    // Смена сцены: интерполировать не между чем — показываем ближайший по времени кадр (при T = 1/2 — A)
+    if (CutState.Load(4) != 0) return T <= 0.5 ? FrameA.Load(pi) : FrameB.Load(pi);
 
     // HUD (маска по истории, HudMask.hlsl): пиксель не менялся kHudFrames пар кадров подряд — выводим
     // его на месте. Иначе на однотонном фоне гипотеза «здесь фон, сдвинутый на вектор фона» совпадает

@@ -84,6 +84,7 @@ int FrameRing::BeginWrite() {
         }
         if (best < 0) return -1;
         slots_[best].writing = true;
+        slots_[best].meta = {};  // старый кадр этого слота сейчас будет затёрт
     }
     // Слот наш; mutex берём вне общей блокировки, чтобы не тормозить рендер-поток
     if (slots_[best].captureMutex->AcquireSync(kKey, kSyncTimeoutMs) != S_OK) {
@@ -106,6 +107,20 @@ void FrameRing::EndWrite(int slot, FrameMeta meta, bool publish) {
         latest_ = slot;
     }
     SetEvent(newFrameEvent_);
+}
+
+int FrameRing::AcquireNext(uint64_t afterId, FrameMeta* meta) {
+    std::lock_guard lock(mutex_);
+    int best = -1;
+    for (int i = 0; i < kSlots; ++i) {
+        const Slot& s = slots_[i];
+        if (s.writing || s.meta.frameId <= afterId) continue;
+        if (best < 0 || s.meta.frameId < slots_[best].meta.frameId) best = i;
+    }
+    if (best < 0) return -1;
+    slots_[best].readers++;
+    if (meta) *meta = slots_[best].meta;
+    return best;
 }
 
 int FrameRing::AcquireLatest(FrameMeta* meta) {

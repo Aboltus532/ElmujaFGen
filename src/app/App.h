@@ -20,7 +20,8 @@ struct CommandLine {
     int selfTestSeconds = 0;               // --selftest N : тестовая сцена + захват на N секунд, итог в лог
     std::optional<CaptureMethod> capture;  // --capture dda|wgc
     std::optional<bool> clickThrough;      // --click-through on|off
-    std::optional<int> genMode;            // --mode x1|x2
+    std::optional<int> genMode;            // --mode x1|x2|x3|auto
+    std::optional<bool> vrr;               // --vrr on|off
     bool diagDump = false;                 // --diag-dump : сохранить один промежуточный кадр и соседей в PNG
     bool useBlend = false;                 // --interp blend|flow : промежуточный кадр смешиванием (для сравнения)
     bool diagNoExclude = false;            // --diag-no-exclude : не скрывать оверлей от DDA (диагностика)
@@ -64,6 +65,8 @@ private:
     void Notify(const std::wstring& title, const std::wstring& text);
     void SaveSettings();
     void ToggleGeneration();
+    void SetGenerationMode(int mode);  // x2 / x3 / Auto (и включить генерацию)
+    void ApplyGeneration();            // передать режим в сессию, сохранить, записать в лог
 
     void BeginSelfTest();
     void FinishSelfTest();

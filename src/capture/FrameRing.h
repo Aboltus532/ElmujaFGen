@@ -25,7 +25,9 @@ struct FrameMeta {
 
 class FrameRing {
 public:
-    static constexpr int kSlots = 4;
+    // Рендер-поток держит до трёх кадров (режиму Auto нужны три последних), захвату нужен ещё
+    // хотя бы один свободный слот и один под самый свежий, ещё не взятый кадр
+    static constexpr int kSlots = 5;
 
     FrameRing() = default;
     FrameRing(const FrameRing&) = delete;
@@ -46,6 +48,10 @@ public:
     // Самый свежий кадр; слот «закрепляется» за читателем до Release (захват его не перезапишет).
     // Возвращает -1, если кадров ещё не было.
     int AcquireLatest(FrameMeta* meta);
+    // Следующий по порядку кадр после afterId (самый старый из более новых, ещё лежащих в кольце);
+    // −1 — новее нет. Так рендер-поток не теряет кадры, когда захват отдал два за одно обновление экрана
+    // (иначе ровная шкала времени кадров видела «пропуск» и начиналась заново).
+    int AcquireNext(uint64_t afterId, FrameMeta* meta);
     void Release(int slot);
     // Перед командами GPU, читающими Texture(slot), — BeginRead, после — EndRead
     bool BeginRead(int slot);

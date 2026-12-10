@@ -163,6 +163,8 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
     float maxBad = 0, maxErr = 0;                                 // наибольшие доля «плохих» блоков и ср. ошибка
     double sumStage[4] = {}, sumTotal = 0;
     int timed = 0;
+    double sumFracGen = 0, sumFracBlend = 0;  // дробное положение T = 1/3, 2/3 (x3, Auto)
+    int fracN = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const Case& c = cases[i];
         buildHistory(c.t0, c.dt, 0);
@@ -219,6 +221,33 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
                   "{:.2f} | bad blocks {:.1f}%, mean block error {:.3f}",
                   i, c.t0, 1.0 / c.dt, pg, pl, pr, pgAll, plAll, pStill, pHud, bad * 100.0f, meanErr);
 
+        // Дробное положение (x3, Auto): тот же поток пары, другие эталоны — в моменты t0 + Δ/3 и t0 + 2Δ/3
+        if (c.dt < 0.04) {
+            double fg[2] = {}, fl[2] = {};
+            for (int k = 1; k <= 2; ++k) {
+                const float tk = float(k) / 3.0f;
+                DrawTestScene(ctx1.Get(), truth.rtv.Get(), width, height, c.t0 + c.dt * tk);
+                interp.Interpolate(ctx, frameA.srv.Get(), frameB.srv.Get(), flow.Flow(0), flow.Flow(1), flow.Luma(0),
+                                   flow.Luma(1), flow.CutState(), flow.HudMask(), flow.GridWidth(), flow.GridHeight(),
+                                   tk, gen.rtv.Get(), w, h);
+                interp.Blend(ctx, frameA.srv.Get(), frameB.srv.Get(), tk, blend.rtv.Get(), w, h);
+                const auto mt = Read(device, ctx, truth.tex.Get(), w, h);
+                const auto gt = Read(device, ctx, gen.tex.Get(), w, h);
+                const auto lt = Read(device, ctx, blend.tex.Get(), w, h);
+                std::vector<uint8_t> mov(size_t(w) * h);
+                for (size_t p = 0; p < mov.size(); ++p)
+                    mov[p] = memcmp(&a[p * 4], &b[p * 4], 3) != 0 || memcmp(&a[p * 4], &mt[p * 4], 3) != 0;
+                fg[k - 1] = Psnr(gt, mt, mov);
+                fl[k - 1] = Psnr(lt, mt, mov);
+                sumFracGen += fg[k - 1];
+                sumFracBlend += fl[k - 1];
+                ++fracN;
+            }
+            Log::Info("case {:2}: fractional T | PSNR moving pixels at T = 1/3: flow {:.2f} dB, blend {:.2f} | "
+                      "T = 2/3: flow {:.2f} dB, blend {:.2f}",
+                      i, fg[0], fl[0], fg[1], fl[1]);
+        }
+
         if (i == 0) {
             SaveTexturePng(device, ctx, frameA.tex.Get(), logDir / "flowtest_1_a.png");
             SaveTexturePng(device, ctx, gen.tex.Get(), logDir / "flowtest_2_flow.png");
@@ -264,7 +293,11 @@ int RunFlowTest(const std::filesystem::path& logDir, int width, int height) {
     Log::Info("FLOW TEST RESULT: scene cuts detected {} of {} (generated frame = A in {}), false detections {} of {} "
               "(max in normal cases: bad blocks {:.1f}%, mean block error {:.3f})",
               cutsDetected, cutCases, cutsExact, falseCuts, cases.size(), maxBad * 100.0f, maxErr);
-    const bool flowOk = gen_ > blend_ + 3.0;
+    const double fracGen = fracN ? sumFracGen / fracN : 0.0, fracBlend = fracN ? sumFracBlend / fracN : 0.0;
+    Log::Info("FLOW TEST RESULT: fractional position (x3, Auto), moving pixels at T = 1/3 and 2/3: flow {:.2f} dB, "
+              "blend {:.2f} dB ({} frames)",
+              fracGen, fracBlend, fracN);
+    const bool flowOk = gen_ > blend_ + 3.0 && fracGen > fracBlend + 3.0;
     // HUD: зоны HUD тестовой сцены (с запасом 8 пикселей). До маски HUD (этап 3) здесь было 33.3 дБ.
     // «Неподвижные пиксели» в целом — только для сведения: туда попадают и однотонные куски движущегося
     // фона, совпавшие в двух кадрах случайно.

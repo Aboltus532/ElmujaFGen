@@ -27,7 +27,8 @@ struct SessionConfig {
     bool diagNoExclude = false;  // диагностика: не скрывать оверлей от захвата (будет «зеркало»)
     bool diagGpu = false;        // диагностика: когда видеокарта выполняет нашу работу (CSV gpu_done_ms)
     bool gpuPriority = true;     // поднять приоритет процесса на видеокарте (см. RaiseProcessGpuPriority)
-    int genMode = 2;             // 1 — вывод 1:1, 2 — x2 (между каждыми двумя кадрами игры — промежуточный)
+    int genMode = 2;             // kGenOff / kGenX2 / kGenX3 / kGenAuto (см. Settings.h)
+    bool vrr = false;            // VRR: x2/x3 выводятся в точное время (Present без ожидания vblank)
     bool diagDump = false;       // диагностика: сохранить один промежуточный кадр и его соседей в PNG
     bool useBlend = false;       // промежуточный кадр — смешиванием, а не по оптическому потоку (--interp blend)
 };
@@ -46,7 +47,8 @@ public:
     bool IsRunning() const { return running_; }  // false — поток завершился (например, потеряно устройство)
     void SetVisible(bool v) { visible_ = v; }    // игра в фокусе и не свёрнута
     void SetShowStats(bool v) { showStats_ = v; }
-    void SetGenMode(int mode) { genMode_ = mode; }  // переключение x1/x2 на лету
+    void SetGenMode(int mode) { genMode_ = mode; }  // переключение режима на лету
+    void SetVrr(bool on) { vrr_ = on; }
     StatsSnapshot GetStats() const;
 
     // Самопроверка: попал ли оверлей в собственный захват. -1 — не проверяли, 0 — нет, 1 — да
@@ -63,6 +65,7 @@ private:
     std::atomic<bool> showStats_{true};
     std::atomic<int> mirror_{-1};
     std::atomic<int> genMode_{2};
+    std::atomic<bool> vrr_{false};
 
     mutable std::mutex statsMutex_;
     StatsSnapshot stats_;

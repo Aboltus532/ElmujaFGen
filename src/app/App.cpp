@@ -16,7 +16,7 @@ constexpr wchar_t kMainClass[] = L"ElmujaFGenMain";
 constexpr UINT kTrayMessage = WM_APP + 1;
 
 // Идентификаторы хоткеев, таймеров и пунктов меню
-enum : int { kHotkeyToggle = 1, kHotkeyStats = 2, kHotkeyGen = 3 };
+enum : int { kHotkeyToggle = 1, kHotkeyStats = 2, kHotkeyGen = 3, kHotkeyMode = 4 };
 enum : UINT_PTR { kTimerTrack = 1, kTimerSelfTestStart = 2, kTimerSelfTestEnd = 3 };
 enum : UINT {
     kMenuStop = 100,
@@ -26,6 +26,10 @@ enum : UINT {
     kMenuStats,
     kMenuCsv,
     kMenuGen,
+    kMenuModeX2,
+    kMenuModeX3,
+    kMenuModeAuto,
+    kMenuVrr,
     kMenuTestScene,
     kMenuOpenLogs,
     kMenuExit,
@@ -69,8 +73,11 @@ CommandLine CommandLine::Parse() {
             cl.testScene = true;
         else if (a == L"--test-fps" && hasValue)
             cl.testFps = std::max(5.0, _wtof(argv[++i]));
-        else if (a == L"--mode" && hasValue)
-            cl.genMode = std::wstring(argv[++i]) == L"x1" ? 1 : 2;
+        else if (a == L"--mode" && hasValue) {
+            const int m = ParseGenMode(ToUtf8(argv[++i]).c_str());
+            if (m) cl.genMode = m;
+        } else if (a == L"--vrr" && hasValue)
+            cl.vrr = std::wstring(argv[++i]) != L"off";
         else if (a == L"--interp" && hasValue)
             cl.useBlend = std::wstring(argv[++i]) == L"blend";
         else if (a == L"--diag-dump")
@@ -140,12 +147,16 @@ int App::Run(const CommandLine& cmd) {
     std::error_code ec;
     std::filesystem::create_directories(logDir_, ec);
     Log::Init(logDir_ / L"elmujafgen.log");
-    Log::Info("==== ElmujaFGen {} (stage 4) started ====", FG_VERSION);
+    Log::Info("==== ElmujaFGen {} (stage 5) started ====", FG_VERSION);
 
     settings_.Load(settingsFile_);
     if (cmd.capture) settings_.capture = *cmd.capture;
     if (cmd.clickThrough) settings_.clickThrough = *cmd.clickThrough;
-    if (cmd.genMode) settings_.genMode = *cmd.genMode;
+    if (cmd.genMode) {
+        settings_.generation = *cmd.genMode != kGenOff;
+        if (*cmd.genMode != kGenOff) settings_.genMode = *cmd.genMode;
+    }
+    if (cmd.vrr) settings_.vrr = *cmd.vrr;
 
     // Невидимое главное окно: нужно для трея, хоткеев и таймеров
     WNDCLASSEXW wc{};
@@ -167,11 +178,14 @@ int App::Run(const CommandLine& cmd) {
     const bool hkToggle = RegisterHotKey(hwnd_, kHotkeyToggle, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F') != FALSE;
     const bool hkStats = RegisterHotKey(hwnd_, kHotkeyStats, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'O') != FALSE;
     const bool hkGen = RegisterHotKey(hwnd_, kHotkeyGen, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G') != FALSE;
-    if (!hkToggle || !hkStats || !hkGen) {
-        Log::Warn("Hotkeys taken by another program: Ctrl+Alt+F {}, Ctrl+Alt+O {}, Ctrl+Alt+G {}",
-                  hkToggle ? "ok" : "taken", hkStats ? "ok" : "taken", hkGen ? "ok" : "taken");
+    const bool hkMode = RegisterHotKey(hwnd_, kHotkeyMode, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M') != FALSE;
+    if (!hkToggle || !hkStats || !hkGen || !hkMode) {
+        Log::Warn("Hotkeys taken by another program: Ctrl+Alt+F {}, Ctrl+Alt+O {}, Ctrl+Alt+G {}, Ctrl+Alt+M {}",
+                  hkToggle ? "ok" : "taken", hkStats ? "ok" : "taken", hkGen ? "ok" : "taken",
+                  hkMode ? "ok" : "taken");
         if (!selfTest_)
-            Notify(L"ElmujaFGen", L"Could not register Ctrl+Alt+F, Ctrl+Alt+O or Ctrl+Alt+G (already used by another program).");
+            Notify(L"ElmujaFGen",
+                   L"Could not register Ctrl+Alt+F, O, G or M (already used by another program).");
     }
 
     SetTimer(hwnd_, kTimerTrack, 250, nullptr);
@@ -195,6 +209,7 @@ int App::Run(const CommandLine& cmd) {
     UnregisterHotKey(hwnd_, kHotkeyToggle);
     UnregisterHotKey(hwnd_, kHotkeyStats);
     UnregisterHotKey(hwnd_, kHotkeyGen);
+    UnregisterHotKey(hwnd_, kHotkeyMode);
     RemoveTrayIcon();
     Log::Info("==== ElmujaFGen exited (code {}) ====", exitCode_);
     Log::Shutdown();
@@ -222,6 +237,9 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 if (session_) session_->SetShowStats(settings_.showStats);
             } else if (wp == kHotkeyGen) {
                 ToggleGeneration();
+            } else if (wp == kHotkeyMode) {
+                // x2 → x3 → Auto → x2
+                SetGenerationMode(settings_.genMode == kGenX2 ? kGenX3 : settings_.genMode == kGenX3 ? kGenAuto : kGenX2);
             }
             return 0;
 
@@ -288,7 +306,8 @@ bool App::StartSession(HWND hwnd) {
     cfg.diagNoExclude = cmd_.diagNoExclude;
     cfg.gpuPriority = cmd_.gpuPriority;
     cfg.diagGpu = cmd_.diagGpu;
-    cfg.genMode = settings_.genMode;
+    cfg.genMode = settings_.EffectiveMode();
+    cfg.vrr = settings_.vrr;
     cfg.diagDump = cmd_.diagDump;
     cfg.useBlend = cmd_.useBlend;
 
@@ -408,8 +427,15 @@ void App::ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | check(settings_.showStats), kMenuStats, L"Show stats\tCtrl+Alt+O");
     AppendMenuW(menu, MF_STRING | check(settings_.csvLog), kMenuCsv, L"Write per-frame CSV log");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | check(settings_.genMode >= 2), kMenuGen,
-                L"Frame generation x2\tCtrl+Alt+G");
+    AppendMenuW(menu, MF_STRING | check(settings_.generation), kMenuGen, L"Frame generation\tCtrl+Alt+G");
+    AppendMenuW(menu, MF_STRING, kMenuModeX2, L"x2: one generated frame per game frame (lowest latency)");
+    AppendMenuW(menu, MF_STRING, kMenuModeX3, L"x3: two generated frames per game frame");
+    AppendMenuW(menu, MF_STRING, kMenuModeAuto, L"Auto: a frame on every monitor refresh (smoothest)");
+    CheckMenuRadioItem(menu, kMenuModeX2, kMenuModeAuto,
+                       settings_.genMode == kGenX3 ? kMenuModeX3 : settings_.genMode == kGenAuto ? kMenuModeAuto : kMenuModeX2,
+                       MF_BYCOMMAND);
+    AppendMenuW(menu, MF_STRING | check(settings_.vrr), kMenuVrr,
+                L"VRR / G-Sync / FreeSync: show x2/x3 frames at exact times");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING, kMenuTestScene,
@@ -457,6 +483,21 @@ void App::HandleMenuCommand(UINT id) {
         case kMenuGen:
             ToggleGeneration();
             break;
+        case kMenuModeX2:
+            SetGenerationMode(kGenX2);
+            break;
+        case kMenuModeX3:
+            SetGenerationMode(kGenX3);
+            break;
+        case kMenuModeAuto:
+            SetGenerationMode(kGenAuto);
+            break;
+        case kMenuVrr:
+            settings_.vrr = !settings_.vrr;
+            SaveSettings();
+            if (session_) session_->SetVrr(settings_.vrr);
+            Log::Info("VRR: {}", settings_.vrr ? "on" : "off");
+            break;
         case kMenuTestScene:
             if (testScene_.IsRunning())
                 testScene_.Stop();
@@ -472,12 +513,22 @@ void App::HandleMenuCommand(UINT id) {
     }
 }
 
-// x1 ↔ x2 на лету, без перезапуска сессии
+// Генерация вкл/выкл и смена режима — на лету, без перезапуска сессии
 void App::ToggleGeneration() {
-    settings_.genMode = settings_.genMode >= 2 ? 1 : 2;
+    settings_.generation = !settings_.generation;
+    ApplyGeneration();
+}
+
+void App::SetGenerationMode(int mode) {
+    settings_.genMode = mode;
+    settings_.generation = true;
+    ApplyGeneration();
+}
+
+void App::ApplyGeneration() {
     SaveSettings();
-    if (session_) session_->SetGenMode(settings_.genMode);
-    Log::Info("Frame generation: {}", settings_.genMode >= 2 ? "x2" : "off (1:1)");
+    if (session_) session_->SetGenMode(settings_.EffectiveMode());
+    Log::Info("Frame generation: {}", settings_.generation ? GenModeName(settings_.genMode) : "off (1:1)");
 }
 
 void App::SaveSettings() {
@@ -518,26 +569,52 @@ void App::FinishSelfTest() {
     Log::Info("SELF-TEST RESULT: click-through: {} | overlay in own capture (mirror): {} | empty updates: {}",
               s.clickThrough ? "yes" : "no", mirror == 1 ? "YES — ERROR" : mirror == 0 ? "no" : "not checked",
               s.skippedUpdates);
+    const bool autoMode = s.genMode == kGenAuto;
+    const std::string genName = s.genMode < kGenX2 ? std::string("off")
+                                : autoMode         ? "auto (" + s.method + ")"
+                                                   : std::format("x{} ({})", s.genFactor, s.method);
     Log::Info("SELF-TEST RESULT: generation {} | generated {:.1f}/s | duplicates dropped {:.1f}/s | "
               "GPU per generated frame {:.3f} ms, all frames {:.3f} ms, panel {:.3f} ms | scene cuts {}{}",
-              s.genMode >= 2 ? "x2 (" + s.method + ")" : std::string("off"), s.generatedFps, s.duplicatesPerSec,
-              s.gpuGenMs, s.gpuFrameMs, s.gpuUiMs, s.sceneCuts,
+              genName, s.generatedFps, s.duplicatesPerSec, s.gpuGenMs, s.gpuFrameMs, s.gpuUiMs, s.sceneCuts,
               s.genNote.empty() ? "" : " | " + s.genNote);
+    Log::Info("SELF-TEST RESULT: pacing {:.2f} ms off the game's motion ({} pairs of shown frames){}{}", s.pacingErrMs,
+              s.pacingSamples,
+              autoMode ? std::format(" | auto: shown {:.1f} ms behind the newest frame, waited for the game {:.1f}/s",
+                                     s.autoDelayMs, s.autoHoldsPerSec)
+                       : std::string(),
+              !s.vrrRequested ? ""
+              : !s.vrrOn      ? " | VRR: tearing not allowed by the driver"
+              : autoMode      ? " | VRR: not used in Auto"
+              : s.vrrState == 1 ? " | VRR: active"
+              : s.vrrState == 0 ? " | VRR: not active (fixed refresh)"
+                                : " | VRR: could not tell");
 
-    // Критерии: захват успевает за сценой; в режиме 1:1 каждый новый кадр выведен (вывод ≈ захват);
-    // добавленная задержка не больше ~1 периода монитора (меньше схема с захватом экрана не даёт;
+    // Критерии: захват успевает за сценой; вывод — сколько ждём в этом режиме; добавленная задержка
+    // не больше ожидаемой для режима + ~1 период монитора (меньше схема с захватом экрана не даёт;
     // 2 периода — признак того, что кадры снова простаивают до следующего vblank); нет «зеркала»
     const double periodMs = s.refreshHz > 0 ? 1000.0 / s.refreshHz : 16.7;
     // С нагрузкой на GPU сцена сама может не успевать за заданным FPS — тогда этот пункт не проверяем
     const bool captureOk = cmd_.testGpuLoad > 0 ? s.captureFps > 5.0 : s.captureFps > expectedFps * 0.8;
-    // x2 (если между кадрами сцены есть место): на каждый кадр игры — один промежуточный,
-    // вывод ≈ 2× игра; настоящий кадр придержан на полинтервала, поэтому к задержке добавляется он
-    const bool genExpected = s.genMode >= 2 && s.captureFps > 0 && 1000.0 / s.captureFps >= 1.8 * periodMs * 1.05;
     const double intervalMs = s.captureFps > 0 ? 1000.0 / s.captureFps : 0.0;
-    const bool outputOk = genExpected ? s.outputFps > s.captureFps * 1.8 && s.generatedFps > s.captureFps * 0.8
-                                      : s.outputFps > s.captureFps * 0.9;
-    const double latencyLimit = periodMs * 1.5 + (genExpected ? intervalMs * 0.5 : 0.0);
-    const bool ok = captureOk && outputOk && s.addedLatencyMs < latencyLimit && mirror != 1;
+    // x2/x3: сколько кадров на кадр игры помещается (как в Session: N − 0.2 периода, с запасом 5%)
+    int factor = s.genMode == kGenX3 ? 3 : s.genMode == kGenX2 ? 2 : 1;
+    while (factor >= 2 && intervalMs < (factor - 0.2) * periodMs * 1.05) --factor;
+    bool outputOk = false;
+    double latencyLimit = periodMs * 1.5;
+    bool pacingOk = true;
+    if (autoMode) {
+        // Auto: кадр на каждое обновление монитора, задержка — около интервала игры, ход ровный
+        outputOk = s.outputFps > s.refreshHz * 0.9 && s.generatedFps > s.captureFps * 0.5;
+        latencyLimit = periodMs * 2.5 + intervalMs + 3.0;
+        pacingOk = s.pacingSamples < 20 || s.pacingErrMs < 2.0;
+    } else if (factor >= 2) {
+        // x2/x3: на каждый кадр игры — N − 1 промежуточных; кадр игры придержан на (N − 1)/N интервала
+        outputOk = s.outputFps > s.captureFps * factor * 0.9 && s.generatedFps > s.captureFps * (factor - 1) * 0.8;
+        latencyLimit += intervalMs * (factor - 1) / factor;
+    } else {
+        outputOk = s.outputFps > s.captureFps * 0.9;
+    }
+    const bool ok = captureOk && outputOk && pacingOk && s.addedLatencyMs < latencyLimit && mirror != 1;
     exitCode_ = ok ? 0 : 1;
     Log::Info("SELF-TEST RESULT: {}", ok ? "OK" : "PROBLEMS FOUND");
 
