@@ -22,6 +22,7 @@ struct CommandLine {
     std::optional<bool> clickThrough;      // --click-through on|off
     std::optional<int> genMode;            // --mode x1|x2|x3|auto
     std::optional<bool> vrr;               // --vrr on|off
+    int autoDepth = 0;                     // --auto-depth 1|2 : диагностика — очередь кадров Auto задана явно
     bool diagDump = false;                 // --diag-dump : сохранить один промежуточный кадр и соседей в PNG
     bool useBlend = false;                 // --interp blend|flow : промежуточный кадр смешиванием (для сравнения)
     bool diagNoExclude = false;            // --diag-no-exclude : не скрывать оверлей от DDA (диагностика)
@@ -74,6 +75,7 @@ private:
     void StopSceneProcess();
 
     HWND hwnd_ = nullptr;
+    std::string modeHotkey_ = "Ctrl+Alt+M";  // какой хоткей режимов удалось занять
     Settings settings_;
     CommandLine cmd_;
     std::filesystem::path exeDir_, logDir_, settingsFile_;

@@ -33,6 +33,9 @@ struct StatsSnapshot {
     int pacingSamples = 0;
     double autoDelayMs = 0;     // Auto: на сколько показ отстаёт от последнего кадра игры (интервал + запас)
     double autoHoldsPerSec = 0;  // Auto: обновлений экрана, когда следующий кадр игры ещё не пришёл
+    int autoDepth = 1;           // Auto: 2 — один кадр в очереди (видеокарта занята игрой)
+    std::string vrrHint;         // почему VRR не может работать (например, NVIDIA + HDMI)
+    std::string modeHotkey = "Ctrl+Alt+M";
     bool vrrOn = false;          // VRR запрошен и видеокарта разрешает tearing
     bool vrrRequested = false;
     int vrrState = -1;           // 1 — кадры показываются вне сетки обновлений (VRR работает), 0 — нет, −1 — неясно

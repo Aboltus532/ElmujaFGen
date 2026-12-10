@@ -29,6 +29,8 @@ struct SessionConfig {
     bool gpuPriority = true;     // поднять приоритет процесса на видеокарте (см. RaiseProcessGpuPriority)
     int genMode = 2;             // kGenOff / kGenX2 / kGenX3 / kGenAuto (см. Settings.h)
     bool vrr = false;            // VRR: x2/x3 выводятся в точное время (Present без ожидания vblank)
+    int autoDepth = 0;           // Auto: 0 — очередь кадров подбирается сама, 1/2 — задана (--auto-depth, диагностика)
+    std::string modeHotkey;      // каким хоткеем переключаются режимы (для панели)
     bool diagDump = false;       // диагностика: сохранить один промежуточный кадр и его соседей в PNG
     bool useBlend = false;       // промежуточный кадр — смешиванием, а не по оптическому потоку (--interp blend)
 };

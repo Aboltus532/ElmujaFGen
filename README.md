@@ -44,7 +44,7 @@ Capture uses standard Windows APIs (DXGI Desktop Duplication or Windows Graphics
 | Ctrl+Alt+F | start on the active window / stop |
 | Ctrl+Alt+O | show / hide the stats panel |
 | Ctrl+Alt+G | frame generation on ↔ off (1:1 output), on the fly |
-| Ctrl+Alt+M | generation mode: x2 → x3 → Auto |
+| Ctrl+Alt+M | generation mode: x2 → x3 → Auto (if another program uses Ctrl+Alt+M: Ctrl+Alt+N or Ctrl+Alt+Shift+G — the panel and the tray menu show which) |
 
 Tray menu (right click): capture method (DDA / WGC), click-through overlay, per-frame CSV log,
 frame generation and its mode, VRR, test scene, logs folder, exit. Settings are stored in `settings.json`
@@ -66,12 +66,16 @@ on and off.
   fractional position between the two neighbouring game frames, so the picture moves exactly one refresh
   further every refresh — at any game FPS below the refresh rate: no 1-1-1-2 judder, and it also works
   where x2 has no room (45–70 FPS at 75 Hz). The price is latency: about one game frame interval plus a few
-  ms (~40 ms at 40–60 FPS on 75 Hz, ~50 ms at 30 FPS) instead of half an interval for x2.
+  ms (~31–37 ms at 40–60 FPS on 75 Hz, ~45 ms at 30 FPS) instead of half an interval for x2. If the game keeps
+  the GPU so busy that our frames miss their refresh even when presented right after the previous one, Auto
+  keeps one frame queued (+1 refresh of latency, "GPU busy: 1 frame queued" on the panel) and later tries
+  again without it.
 - **VRR (experimental)** — tray option *VRR / G-Sync / FreeSync*. With x2 and x3, frames are presented at the
   exact moment instead of waiting for the next refresh, so a variable-refresh monitor shows them evenly
   (no 1-1-1-2). Works only if the driver applies VRR to the overlay window (G-Sync / FreeSync enabled for
-  windowed mode). The panel says whether it is active: ElmujaFGen measures how long the monitor's refreshes
-  last. Not verified on a VRR monitor yet (on a fixed 75 Hz monitor it correctly reports "not active").
+  windowed mode). The panel says whether it is active (ElmujaFGen measures how long the monitor's refreshes
+  last) and, if not, a likely reason. **NVIDIA GPUs don't support FreeSync over HDMI** — only DisplayPort or
+  HDMI 2.1 VRR; FreeSync over HDMI works with AMD GPUs. Not verified on a working VRR setup yet.
 
 Game frames come from Windows with timestamps rounded to refreshes (a 28 FPS game on 75 Hz shows intervals of
 26.7 and 40 ms instead of an even 35.7). ElmujaFGen estimates the game's own even timeline from them (a
@@ -87,10 +91,16 @@ and the game time step of two consecutive frames, 0 = perfectly even):
 | x2 | 37.5 FPS | 75 FPS | 0.01 ms | 26 ms |
 | x2 | 30 FPS | 60 FPS | 5.0 ms (1-1-1-2) | 28 ms |
 | x3 | 20 FPS | 60 FPS | 5.0 ms | 43 ms |
-| Auto | 30 FPS | 75 FPS | 0.1 ms | 46–53 ms |
-| Auto | 40 FPS | 75 FPS | 0.1 ms | 38–40 ms |
+| Auto | 30 FPS | 75 FPS | 0.1 ms | 45 ms |
+| Auto | 40 FPS | 75 FPS | 0.1 ms | 37 ms |
 | Auto | 50 FPS | 75 FPS | 0.1 ms | 40 ms |
-| Auto | 60 FPS | 75 FPS | 0.1–0.9 ms | 37 ms |
+| Auto | 60 FPS | 75 FPS | 0.1–0.4 ms | 31 ms |
+
+In a heavy game the picture is different. Cyberpunk 2077 with ray tracing (GPU at 100%, ~30–43 FPS):
+x2 — ~60 FPS output, ~40 ms latency; Auto in 0.5.0 — only ~50 of 75 frames made it to their refresh (fixed
+in 0.5.1 by the queued frame), latency ~60–70 ms. Frame generation also takes GPU time from the game:
+its own FPS went from ~43 (generation off) to ~30–34. **Leave the GPU some headroom** — cap the game's FPS
+a bit below what it reaches on its own — and in GPU-heavy games prefer x2: it has the lowest latency.
 
 ### Stats panel
 
@@ -172,6 +182,7 @@ At fractional positions (T = 1/3 and 2/3, 1080p) moving pixels score 25.3 dB wit
 | `--capture dda\|wgc`, `--mode x1\|x2\|x3\|auto`, `--vrr on\|off`, `--click-through on\|off` | override settings |
 | `--test-scene`, `--test-fps F` | open the test scene / set its frame rate |
 | `--test-gpu-load N` | synthetic GPU load in the test scene (N × 64 MB copies per frame) |
+| `--auto-depth 1\|2` | diagnostics: Auto without / with a queued frame instead of choosing by itself |
 | `--interp blend` | build the generated frame by blending instead of optical flow (for comparison) |
 | `--flow-test [WxH]` | interpolation quality test (see above) |
 | `--diag-dump` | save one generated frame and both neighbours to `logs\dump_*.png` |
@@ -245,11 +256,12 @@ The result is a single `build\Release\ElmujaFGen.exe` (static CRT, no DLLs next 
   game frame interval more latency than x2.
 - **Auto right after start** presents a frame slightly earlier than needed and adapts: if a frame misses its
   refresh, one refresh is skipped (a short hitch) and the margin grows.
-- **VRR is experimental** and has not been tested on a VRR monitor yet; it most likely needs G-Sync / FreeSync
-  enabled for windowed applications. Auto doesn't use it.
-- **Busy GPU.** When the game keeps the GPU at 100%, our tiny GPU work has to wait for the game's work
-  (~2.6 ms in Cyberpunk 2077 with ray tracing instead of ~0.1 ms), and some frames reach the screen one
-  refresh later. ElmujaFGen raises its own GPU scheduling priority to reduce this.
+- **VRR is experimental** and has not been tested on a working VRR setup yet; it most likely needs G-Sync /
+  FreeSync enabled for windowed applications (and, with an NVIDIA GPU, DisplayPort). Auto doesn't use it.
+- **Busy GPU.** When the game keeps the GPU at 100%, our GPU work has to wait for the game's work, frames
+  reach the screen later (Cyberpunk 2077 with ray tracing: ~16 ms from Present to screen instead of ~9),
+  and the game itself loses FPS (~43 → ~30–34 there). ElmujaFGen raises its own GPU scheduling priority;
+  making the work cheaper is stage 6. Cap the game's FPS to leave headroom.
 - **The overlay disables the game's independent flip**, so Windows composes the game's image — up to one
   extra refresh of latency that ElmujaFGen cannot measure.
 - **DDA sees everything on top of the game** (notifications, other windows) — consider Focus Assist.

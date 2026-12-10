@@ -76,7 +76,9 @@ CommandLine CommandLine::Parse() {
         else if (a == L"--mode" && hasValue) {
             const int m = ParseGenMode(ToUtf8(argv[++i]).c_str());
             if (m) cl.genMode = m;
-        } else if (a == L"--vrr" && hasValue)
+        } else if (a == L"--auto-depth" && hasValue)
+            cl.autoDepth = std::clamp(_wtoi(argv[++i]), 0, 2);
+        else if (a == L"--vrr" && hasValue)
             cl.vrr = std::wstring(argv[++i]) != L"off";
         else if (a == L"--interp" && hasValue)
             cl.useBlend = std::wstring(argv[++i]) == L"blend";
@@ -178,14 +180,30 @@ int App::Run(const CommandLine& cmd) {
     const bool hkToggle = RegisterHotKey(hwnd_, kHotkeyToggle, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F') != FALSE;
     const bool hkStats = RegisterHotKey(hwnd_, kHotkeyStats, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'O') != FALSE;
     const bool hkGen = RegisterHotKey(hwnd_, kHotkeyGen, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G') != FALSE;
-    const bool hkMode = RegisterHotKey(hwnd_, kHotkeyMode, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M') != FALSE;
+    // Хоткей режимов: Ctrl+Alt+M бывает занят другой программой — тогда запасные
+    struct ModeKey {
+        UINT mods, vk;
+        const char* name;
+    };
+    const ModeKey modeKeys[] = {{MOD_CONTROL | MOD_ALT, 'M', "Ctrl+Alt+M"},
+                                {MOD_CONTROL | MOD_ALT, 'N', "Ctrl+Alt+N"},
+                                {MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'G', "Ctrl+Alt+Shift+G"}};
+    bool hkMode = false;
+    for (const ModeKey& k : modeKeys) {
+        if (RegisterHotKey(hwnd_, kHotkeyMode, k.mods | MOD_NOREPEAT, k.vk)) {
+            hkMode = true;
+            modeHotkey_ = k.name;
+            break;
+        }
+    }
+    if (hkMode && modeHotkey_ != "Ctrl+Alt+M") Log::Info("Ctrl+Alt+M is taken by another program — modes: {}", modeHotkey_);
     if (!hkToggle || !hkStats || !hkGen || !hkMode) {
-        Log::Warn("Hotkeys taken by another program: Ctrl+Alt+F {}, Ctrl+Alt+O {}, Ctrl+Alt+G {}, Ctrl+Alt+M {}",
+        Log::Warn("Hotkeys taken by another program: Ctrl+Alt+F {}, Ctrl+Alt+O {}, Ctrl+Alt+G {}, mode switch {}",
                   hkToggle ? "ok" : "taken", hkStats ? "ok" : "taken", hkGen ? "ok" : "taken",
                   hkMode ? "ok" : "taken");
         if (!selfTest_)
-            Notify(L"ElmujaFGen",
-                   L"Could not register Ctrl+Alt+F, O, G or M (already used by another program).");
+            Notify(L"ElmujaFGen", L"Could not register some hotkeys (already used by another program). "
+                                  L"Use the tray menu instead.");
     }
 
     SetTimer(hwnd_, kTimerTrack, 250, nullptr);
@@ -308,6 +326,8 @@ bool App::StartSession(HWND hwnd) {
     cfg.diagGpu = cmd_.diagGpu;
     cfg.genMode = settings_.EffectiveMode();
     cfg.vrr = settings_.vrr;
+    cfg.autoDepth = cmd_.autoDepth;
+    cfg.modeHotkey = modeHotkey_;
     cfg.diagDump = cmd_.diagDump;
     cfg.useBlend = cmd_.useBlend;
 
@@ -428,6 +448,8 @@ void App::ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | check(settings_.csvLog), kMenuCsv, L"Write per-frame CSV log");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | check(settings_.generation), kMenuGen, L"Frame generation\tCtrl+Alt+G");
+    const std::wstring nextMode = L"Generation mode (next: " + FromUtf8(modeHotkey_) + L")";
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, nextMode.c_str());
     AppendMenuW(menu, MF_STRING, kMenuModeX2, L"x2: one generated frame per game frame (lowest latency)");
     AppendMenuW(menu, MF_STRING, kMenuModeX3, L"x3: two generated frames per game frame");
     AppendMenuW(menu, MF_STRING, kMenuModeAuto, L"Auto: a frame on every monitor refresh (smoothest)");
@@ -605,7 +627,8 @@ void App::FinishSelfTest() {
     if (autoMode) {
         // Auto: кадр на каждое обновление монитора, задержка — около интервала игры, ход ровный
         outputOk = s.outputFps > s.refreshHz * 0.9 && s.generatedFps > s.captureFps * 0.5;
-        latencyLimit = periodMs * 2.5 + intervalMs + 3.0;
+        // С кадром в очереди (видеокарта занята) — на период больше
+        latencyLimit = periodMs * (s.autoDepth > 1 ? 3.5 : 2.5) + intervalMs + 3.0;
         pacingOk = s.pacingSamples < 20 || s.pacingErrMs < 2.0;
     } else if (factor >= 2) {
         // x2/x3: на каждый кадр игры — N − 1 промежуточных; кадр игры придержан на (N − 1)/N интервала

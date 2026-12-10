@@ -85,8 +85,9 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
             else
                 ImGui::TextColored(ImVec4(0.5f, 1, 0.5f, 1), "Generation %s: +%.1f frames/s", mode, s.generatedFps);
             if (s.genMode == kGenAuto && s.autoDelayMs > 0)
-                ImGui::TextDisabled("  shown %.1f ms behind the newest game frame, waited for the game %.0f/s",
-                                    s.autoDelayMs, s.autoHoldsPerSec);
+                ImGui::TextDisabled("  shown %.1f ms behind the newest game frame, waited for the game %.0f/s%s",
+                                    s.autoDelayMs, s.autoHoldsPerSec,
+                                    s.autoDepth > 1 ? ", GPU busy: 1 frame queued" : "");
             if (s.genMode >= kGenX2 && s.method == "optical flow")
                 ImGui::TextDisabled("  scene cuts: %llu (frame repeated instead of interpolated)", s.sceneCuts);
             if (s.pacingSamples > 0)
@@ -98,9 +99,11 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
             else if (s.vrrOn && s.vrrState == 1)
                 ImGui::TextColored(ImVec4(0.5f, 1, 0.5f, 1), "VRR: active (frames shown at exact times)");
             else if (s.vrrOn && s.vrrState == 0)
-                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "VRR: not active (Windows shows the overlay at fixed refresh)");
+                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "VRR: not active (the monitor runs at a fixed refresh)");
             else if (s.vrrOn)
                 ImGui::TextDisabled("VRR: checking...");
+            if (s.vrrRequested && s.vrrState != 1 && !s.vrrHint.empty())
+                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "  %s", s.vrrHint.c_str());
             // Не меньше нуля: у WGC метка кадра указывает в будущее, и сумма бывает чуть отрицательной
             ImGui::Text("Added latency: %s%.1f ms", s.displayMeasured ? "" : "~", std::max(0.0, s.addedLatencyMs));
             ImGui::TextDisabled("  capture %.1f + wait %.1f + to screen %s%.1f", s.latCaptureMs, s.latWaitMs,
@@ -109,7 +112,8 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
                         s.gpuUiMs);
             if (!s.clickThrough) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Overlay is not click-through");
             if (!s.warning.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", s.warning.c_str());
-            ImGui::TextDisabled("Ctrl+Alt+G on/off · Ctrl+Alt+M x2/x3/Auto · Ctrl+Alt+O hide · Ctrl+Alt+F stop");
+            ImGui::TextDisabled("Ctrl+Alt+G on/off · %s x2/x3/Auto · Ctrl+Alt+O hide · Ctrl+Alt+F stop",
+                                s.modeHotkey.c_str());
         }
         ImGui::End();
     }

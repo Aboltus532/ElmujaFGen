@@ -22,6 +22,7 @@
 #include <format>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -58,6 +59,13 @@ constexpr double kAutoMarginMs = 2.0;
 // Так опоздания не повторяются каждые несколько секунд, а запас подстраивается под нагрузку игры.
 constexpr double kAutoStartLeadMs = 6.0;
 constexpr double kAutoMinLeadMs = 4.0;
+// Auto: если кадры опаздывают даже при Present сразу после обновления (игра держит видеокарту на 100%,
+// наша работа ждёт её — Cyberpunk 2077 с трассировкой лучей: половина кадров показывалась на обновление
+// позже, Auto выдавал ~50 кадров вместо 75), в очереди разрешается один кадр: срок на наш кадр —
+// период + autoLeadMs вместо autoLeadMs, задержка на период больше. Запас и тут подстраивается сам.
+// Через kAutoDepthRetryMs без опозданий пробуем снова без очереди; если опоздания вернулись сразу,
+// следующая попытка — вдвое позже.
+constexpr double kAutoDepthRetryMs = 20000.0;
 // Auto: T ближе к 0 или 1, чем это, — показываем сам кадр игры (интерполяция ничего не добавит)
 constexpr float kAutoSnapT = 0.02f;
 // Сколько кадров игры держит рендер-поток. Auto в момент прихода нового кадра ещё показывает
@@ -100,6 +108,44 @@ double QueryRefreshPeriodMs(HMONITOR monitor) {
     if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
         return 1000.0 / dm.dmDisplayFrequency;
     return 1000.0 / 60.0;
+}
+
+// Как монитор подключён к видеокарте (HDMI, DisplayPort…) — по пути отображения Windows
+DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY MonitorConnection(HMONITOR monitor) {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(monitor, &mi)) return DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER;
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS)
+        return DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) !=
+        ERROR_SUCCESS)
+        return DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER;
+    for (UINT32 i = 0; i < numPaths; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) == ERROR_SUCCESS && wcscmp(src.viewGdiDeviceName, mi.szDevice) == 0)
+            return paths[i].targetInfo.outputTechnology;
+    }
+    return DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER;
+}
+
+// Почему VRR не может заработать в принципе (пусто — причин не видно)
+std::string VrrHint(HMONITOR monitor, UINT gpuVendorId) {
+    const auto conn = MonitorConnection(monitor);
+    constexpr UINT kNvidia = 0x10DE;
+    if (conn == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15) return "The monitor is on VGA: no VRR over VGA.";
+    // FreeSync по HDMI — технология AMD; видеокарты NVIDIA умеют VRR по HDMI только в стандарте HDMI 2.1
+    if (conn == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI && gpuVendorId == kNvidia)
+        return "Monitor on HDMI + NVIDIA GPU: FreeSync over HDMI is not supported (only HDMI 2.1 VRR or DisplayPort).";
+    if (gpuVendorId == kNvidia)
+        return "Check NVIDIA Control Panel: Set up G-SYNC - enable for windowed and full screen mode.";
+    return "Check that FreeSync / VRR is enabled for this monitor in the GPU driver.";
 }
 
 // Ровная шкала времени кадров игры.
@@ -443,10 +489,19 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         stats_.refreshHz = 1000.0 / periodMs;
         stats_.clickThrough = overlay.ClickThroughActive();
         stats_.method = flowOk ? "optical flow" : "blend";
+        stats_.modeHotkey = cfg.modeHotkey.empty() ? "Ctrl+Alt+M" : cfg.modeHotkey;
+    }
+    {
+        DXGI_ADAPTER_DESC1 ad{};
+        gpu.adapter->GetDesc1(&ad);
+        const std::string hint = VrrHint(cfg.target.monitor, ad.VendorId);
+        std::lock_guard lock(statsMutex_);
+        stats_.vrrHint = hint;
     }
     Log::Info("Session started: monitor {:.2f} Hz ({:.3f} ms), generation {}, generated frame: {}, VRR: {}",
               1000.0 / periodMs, periodMs, GenModeName(cfg.genMode), flowOk ? "optical flow" : "blend",
               !cfg.vrr ? "off" : gpu.tearingSupported ? "on" : "requested, but the driver does not allow tearing");
+    if (cfg.vrr) Log::Info("VRR hint: {}", GetStats().vrrHint);
     running_ = true;
     initResult.set_value({});  // успех — главный поток может продолжать
 
@@ -467,7 +522,11 @@ void Session::RenderThread(std::promise<std::string> initResult) {
     int64_t autoSinceQpc = 0;    // когда включился Auto (первые секунды — прогрев, опоздания не в счёт)
     double autoLeadMs = std::min(kAutoStartLeadMs, periodMs - 2.0);  // за сколько до обновления делаем Present
     double autoLeadFloorMs = kAutoMinLeadMs;  // ниже этого запас не опускается (было опоздание)
-    int64_t lastAutoMissQpc = 0;
+    int64_t autoFloorDecayQpc = 0;  // когда последний раз снижали порог запаса
+    int64_t autoLastMissQpc = 0;    // когда кадр Auto последний раз опоздал
+    int autoDepth = cfg.autoDepth == 2 ? 2 : 1;  // сколько обновлений вперёд выводим (2 — один кадр в очереди)
+    int64_t autoDepthSinceQpc = 0;
+    double autoDepthRetryMs = kAutoDepthRetryMs;
     int lastMode = 0;
     std::deque<PendingPresent> pending;
     StatsWindow win;
@@ -596,7 +655,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
 
     // Счётчики с начала сессии (для сводки в логе)
     struct {
-        int skippedGen = 0, dropped = 0, autoHolds = 0;
+        int skippedGen = 0, dropped = 0, autoHolds = 0, autoSkipped = 0;
     } totals;
     int publishCount = 0;
 
@@ -630,13 +689,24 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         s.pacingSamples = win.pacingSamples;
         s.pacingErrMs = win.pacingSamples > 0 ? win.sumPacing / win.pacingSamples : 0.0;
         s.autoDelayMs = mode == kGenAuto ? autoDelayMs : 0.0;
+        s.autoDepth = autoDepth;
         if (mode == kGenAuto && win.autoSkipped == 0) {  // секунда без опозданий
-            if (QpcToMs(now - lastAutoMissQpc) > 10000.0) {
+            if (QpcToMs(now - autoFloorDecayQpc) > 10000.0 && QpcToMs(now - autoLastMissQpc) > 10000.0) {
                 autoLeadFloorMs = std::max(kAutoMinLeadMs, autoLeadFloorMs - 0.25);
-                lastAutoMissQpc = now;  // следующее снижение порога — ещё через 10 с
+                autoFloorDecayQpc = now;  // следующее снижение порога — ещё через 10 с
             }
             autoLeadMs = std::max(autoLeadFloorMs, autoLeadMs - 0.5);
+            // Очередь из одного кадра давно не опаздывала — пробуем снова без неё (с самым ранним Present)
+            if (autoDepth == 2 && cfg.autoDepth == 0 && QpcToMs(now - autoDepthSinceQpc) > autoDepthRetryMs &&
+                QpcToMs(now - autoLastMissQpc) > 10000.0) {
+                autoDepth = 1;
+                autoDepthSinceQpc = now;
+                autoLeadMs = autoLeadFloorMs = periodMs - 2.0;
+                Log::Info("Auto: trying again without a queued frame");
+            }
         }
+        // Без очереди продержались долго — интервал попыток снова короткий
+        if (autoDepth == 1 && QpcToMs(now - autoDepthSinceQpc) > 60000.0) autoDepthRetryMs = kAutoDepthRetryMs;
         s.autoHoldsPerSec = win.autoHolds * 1000.0 / elapsedMs;
         s.vrrRequested = vrr_.load();
         s.vrrOn = s.vrrRequested && gpu.tearingSupported;
@@ -664,14 +734,14 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         }
         if (cfg.selfTest)
             Log::Info("diag: game {:.1f} FPS, output {:.1f} FPS (generated {:.1f}, skipped {}, "
-                      "real dropped {}, superseded {}, auto holds {}, auto skipped {}, auto lead {:.1f} ms, "
+                      "real dropped {}, superseded {}, auto holds {}, auto skipped {}, auto lead {:.1f} ms, queue {}, "
                       "clock restarts {}, lost frames {}), "
                       "duplicates dropped {:.1f}/s, "
                       "latency {:.1f} ms (to screen {:.1f}), pacing {:.2f} ms ({} samples), variable refreshes {}/{}, "
                       "max wait {:.1f} ms, "
                       "GPU per generated frame {:.3f} ms",
                       s.captureFps, s.outputFps, s.generatedFps, win.skippedGen, win.dropped, win.superseded,
-                      win.autoHolds, win.autoSkipped, autoLeadMs, clock.TakeRestarts(), clock.TakeSkips(),
+                      win.autoHolds, win.autoSkipped, autoLeadMs, autoDepth - 1, clock.TakeRestarts(), clock.TakeSkips(),
                       s.duplicatesPerSec, s.addedLatencyMs, s.latDisplayMs,
                       s.pacingErrMs, win.pacingSamples, win.refreshVariable, win.refreshSamples, win.maxWaitMs,
                       s.gpuGenMs);
@@ -680,15 +750,19 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         totals.skippedGen += win.skippedGen;
         totals.dropped += win.dropped;
         totals.autoHolds += win.autoHolds;
+        totals.autoSkipped += win.autoSkipped;
         if (!cfg.selfTest && ++publishCount % kLogSummaryEverySec == 0)
             Log::Info("summary: game {:.1f} FPS, output {:.1f} FPS, mode {}, generated {:.1f}/s, latency {:.1f} ms "
                       "(wait {:.1f} + to screen {:.1f}), pacing {:.1f} ms, GPU per generated frame {:.2f} ms, "
-                      "duplicates {:.1f}/s{} | since start: generated skipped {}, real dropped {}, auto holds {}, "
-                      "scene cuts {}{}",
+                      "duplicates {:.1f}/s{}{} | since start: generated skipped {}, real dropped {}, auto holds {}, "
+                      "auto skipped {}, scene cuts {}{}",
                       s.captureFps, s.outputFps, GenModeName(mode), s.generatedFps, s.addedLatencyMs, s.latWaitMs,
                       s.latDisplayMs, s.pacingErrMs, s.gpuGenMs, s.duplicatesPerSec,
                       s.vrrOn ? (vrrState == 1 ? ", VRR active" : vrrState == 0 ? ", VRR not active" : ", VRR ?") : "",
-                      totals.skippedGen, totals.dropped, totals.autoHolds, s.sceneCuts,
+                      mode == kGenAuto ? std::format(", auto: delay {:.1f} ms, lead {:.1f} ms, queue {}", autoDelayMs,
+                                                     autoLeadMs, autoDepth - 1)
+                                       : std::string(),
+                      totals.skippedGen, totals.dropped, totals.autoHolds, totals.autoSkipped, s.sceneCuts,
                       s.genNote.empty() ? "" : " | " + s.genNote);
         if (win.gpuSamples > 0)
             Log::Info("GPU diag: our work finished {:.1f} ms after Present (average), "
@@ -779,16 +853,19 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         const int slot = ring.AcquireNext(hist.empty() ? 0 : hist.back().meta.frameId, &meta);
         if (slot < 0) return false;
         HeldFrame f{slot, meta, clock.OnFrame(meta.captureQpc, MsToQpc(kGenMaxIntervalMs))};
-        // Насколько позже своего момента на шкале кадр оказался у нас (максимум за последние ~32 кадра:
-        // первые кадры сессии бывают со старыми метками, и «медленно забываемый» максимум держал лишнюю
-        // задержку Auto десятки секунд)
+        // Насколько позже своего момента на шкале кадр оказался у нас — второе по величине за последние
+        // ~32 кадра. Не «медленно забываемый» максимум: первые кадры сессии бывают со старыми метками, и он
+        // держал лишнюю задержку Auto десятки секунд. И не сам максимум: один запоздавший кадр (сбой захвата)
+        // поднимал задержку на 20 мс на несколько секунд — пусть лучше один раз придержится картинка.
         const double lag = QpcToMs(meta.arrivalQpc - f.time);
         if (lag > -100.0 && lag < 1000.0) {
             win.sumLag += lag;
             ++win.lagSamples;
             recentLags.push_back(lag);
             if (recentLags.size() > 32) recentLags.pop_front();
-            lagMaxMs = *std::max_element(recentLags.begin(), recentLags.end());
+            std::vector<double> sorted(recentLags.begin(), recentLags.end());
+            std::sort(sorted.begin(), sorted.end());
+            lagMaxMs = sorted[sorted.size() >= 2 ? sorted.size() - 2 : 0];
         }
         hist.push_back(f);
         while (hist.size() > kHeldFrames) {
@@ -870,28 +947,44 @@ void Session::RenderThread(std::promise<std::string> initResult) {
             // которые уже пришли, и с каждым обновлением сдвигается ровно на период монитора — без
             // рывков 1-1-1-2, при любом FPS игры. Цена — задержка около одного интервала игры.
             waitVBlank();
-            const int64_t presentAt = QpcNow() + MsToQpc(std::max(0.0, periodMs - autoLeadMs));
+            // Present — за autoLeadMs до следующего обновления (с очередью кадр покажется ещё через одно)
+            const double presentAfterMs = std::max(1.0, periodMs - autoLeadMs);
+            const int64_t presentAt = QpcNow() + MsToQpc(presentAfterMs);
             sleepUntil(presentAt);
             while (takeNewFrame()) newArrived = true;
             if (hist.empty()) {
                 publishStatsIfDue();
                 continue;
             }
-            // Наш прошлый кадр должен был появиться на только что прошедшем обновлении. Если ещё нет —
-            // он опоздал и покажется на следующем: этот пропускаем (иначе встанет в очередь за ним, и все
-            // кадры дальше покажутся на период позже), а Present впредь делаем раньше
+            // Наш прошлый кадр (с очередью — позапрошлый) должен был появиться на только что прошедшем
+            // обновлении. Если ещё нет — он опоздал и покажется на следующем: этот пропускаем (иначе встанет
+            // в очередь за ним, и все кадры дальше покажутся на период позже), а Present впредь делаем раньше
             pollFrameStats();
             UINT queued = 0;
             overlay.SwapChain()->GetLastPresentCount(&queued);
-            if (displayedKnown && queued > displayedCount && lastPresentQpc > 0 &&
-                QpcToMs(QpcNow() - lastPresentQpc) < 2.0 * periodMs) {
+            if (displayedKnown && queued > displayedCount + UINT(autoDepth - 1) && lastPresentQpc > 0 &&
+                QpcToMs(QpcNow() - lastPresentQpc) < 2.0 * periodMs * autoDepth) {
                 ++win.autoSkipped;
+                const int64_t now = QpcNow();
                 // Первые секунды Auto — прогрев шейдеров и частот видеокарты: опоздания тогда не в счёт
-                if (QpcToMs(QpcNow() - autoSinceQpc) > 3000.0) {
-                    autoLeadFloorMs = std::min(autoLeadMs + 0.5, periodMs - 2.0);
-                    autoLeadMs = std::min(autoLeadMs + 1.5, periodMs - 2.0);
+                if (QpcToMs(now - autoSinceQpc) > 3000.0) {
+                    if (autoDepth == 1 && autoLeadMs >= periodMs - 2.5 && cfg.autoDepth == 0) {
+                        // Опаздывает даже Present сразу после обновления — нужен кадр в очереди. Запас
+                        // начинается с наибольшего и дальше снижается, пока кадры успевают.
+                        autoDepth = 2;
+                        autoLeadFloorMs = kAutoMinLeadMs;
+                        // Вернулись к очереди сразу после попытки без неё — следующая попытка позже
+                        if (QpcToMs(now - autoDepthSinceQpc) < 10000.0)
+                            autoDepthRetryMs = std::min(autoDepthRetryMs * 2.0, 160000.0);
+                        autoDepthSinceQpc = now;
+                        Log::Info("Auto: frames miss their refresh even when presented right after it (GPU busy) — "
+                                  "keeping one frame queued (+1 refresh of latency)");
+                    } else {
+                        autoLeadFloorMs = std::min(autoLeadMs + 0.5, periodMs - 2.0);
+                        autoLeadMs = std::min(autoLeadMs + 1.5, periodMs - 2.0);
+                    }
                 }
-                lastAutoMissQpc = QpcNow();
+                autoLastMissQpc = now;
                 publishStatsIfDue();
                 continue;
             }
