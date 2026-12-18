@@ -113,9 +113,13 @@ void StatsOverlay::Render(ID3D11RenderTargetView* rtv, unsigned width, unsigned 
             ImGui::Text("GPU: %.2f ms per generated frame  (all frames %.2f, panel %.2f)", s.gpuGenMs, s.gpuFrameMs,
                         s.gpuUiMs);
             if (s.gpuTotalPct >= 0) {
-                ImGui::Text("GPU load: %.0f%%  (game %.0f%%, ElmujaFGen %.0f%%)", s.gpuTotalPct, s.gpuGamePct,
-                            s.gpuOursPct);
+                ImGui::Text("GPU load: %.0f%%  (game %.0f%%, ElmujaFGen %.0f%%, priority %s)", s.gpuTotalPct,
+                            s.gpuGamePct, s.gpuOursPct, s.gpuPriority.c_str());
                 // Видеокарта упёрлась: игра копит кадры в очереди — это и есть задержка, которую убирает Reflex
+                if (s.gameOnOtherGpu)
+                    ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1),
+                                       "  The game renders on another GPU: set it to High performance\n"
+                                       "  in Windows Settings > Display > Graphics");
                 if (s.gpuTotalPct >= 95.0)
                     ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1),
                                        "  GPU maxed out: the game queues frames (+latency). Cap its FPS ~10%% lower\n"

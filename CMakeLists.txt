@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(ElmujaFGen VERSION 0.5.2 LANGUAGES CXX)
+project(ElmujaFGen VERSION 0.5.3 LANGUAGES CXX)
 
 # --- Общие настройки компилятора ---
 set(CMAKE_CXX_STANDARD 20)

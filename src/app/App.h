@@ -29,7 +29,7 @@ struct CommandLine {
     bool useBlend = false;                 // --interp blend|flow : промежуточный кадр смешиванием (для сравнения)
     bool diagNoExclude = false;            // --diag-no-exclude : не скрывать оверлей от DDA (диагностика)
     bool diagGpu = false;                  // --diag-gpu : замер, когда GPU выполняет нашу работу
-    bool gpuPriority = true;               // --gpu-priority on|off (диагностика)
+    std::optional<int> gpuPriority;        // --gpu-priority realtime|high|normal (off = normal)
     bool testScene = false;                // --test-scene : сразу открыть тестовую сцену
     double testFps = 37.5;                 // --test-fps 40
     int testGpuLoad = 0;                   // --test-gpu-load 100 (нагрузка на GPU в тестовой сцене)

@@ -16,8 +16,9 @@ class GpuLoadMonitor {
 public:
     struct Sample {
         double total = 0;  // загрузка самого занятого движка видеокарты, % (как в Диспетчере задач)
-        double game = 0;   // из неё — процессом игры
-        double ours = 0;   // и нами
+        double game = 0;   // игра — на самом занятом её движке
+        double ours = 0;   // мы — так же (игра и мы бываем на разных движках, сумма тут не имеет смысла)
+        bool gameOnOtherGpu = false;  // игра заметно работает на другой видеокарте (не той, где монитор)
     };
 
     GpuLoadMonitor() = default;
@@ -26,8 +27,9 @@ public:
     ~GpuLoadMonitor();
 
     bool Init();
-    // Раз в секунду. Первый замер после Init — без данных (счётчикам нужны два отсчёта).
-    bool Measure(DWORD gamePid, DWORD ourPid, Sample* out);
+    // Раз в секунду, по видеокарте adapter (та, к которой подключён монитор).
+    // Первый замер после Init — без данных (счётчикам нужны два отсчёта).
+    bool Measure(DWORD gamePid, DWORD ourPid, LUID adapter, Sample* out);
 
 private:
     PDH_HQUERY query_ = nullptr;

@@ -26,7 +26,7 @@ struct SessionConfig {
     bool selfTest = false;  // режим самопроверки: метка в углу + проверка «зеркала»
     bool diagNoExclude = false;  // диагностика: не скрывать оверлей от захвата (будет «зеркало»)
     bool diagGpu = false;        // диагностика: когда видеокарта выполняет нашу работу (CSV gpu_done_ms)
-    bool gpuPriority = true;     // поднять приоритет процесса на видеокарте (см. RaiseProcessGpuPriority)
+    int gpuPriority = 2;         // приоритет процесса на видеокарте: kGpuPriority* (GpuDevice.h)
     int genMode = 2;             // kGenOff / kGenX2 / kGenX3 / kGenAuto (см. Settings.h)
     bool vrr = false;            // VRR: x2/x3 выводятся в точное время (Present без ожидания vblank)
     bool lowLatency = false;     // низкая задержка: кадр игры сразу, дальше экстраполяция (экспериментально)
@@ -53,8 +53,10 @@ public:
     void SetGenMode(int mode) { genMode_ = mode; }  // переключение режима на лету
     void SetVrr(bool on) { vrr_ = on; }
     void SetLowLatency(bool on) { lowLatency_ = on; }
+    void SetGpuPriority(int level);  // приоритет на видеокарте — на лету
     // Загрузка видеокарты, % (меряет главный поток по счётчикам Windows): всего, игрой и нами
-    void SetGpuLoad(double total, double game, double ours);
+    void SetGpuLoad(double total, double game, double ours, bool gameOnOtherGpu);
+    LUID AdapterLuid() const { return adapterLuid_; }  // видеокарта сессии (известна после Start)
     StatsSnapshot GetStats() const;
 
     // Самопроверка: попал ли оверлей в собственный захват. -1 — не проверяли, 0 — нет, 1 — да
@@ -73,6 +75,8 @@ private:
     std::atomic<int> genMode_{2};
     std::atomic<bool> vrr_{false};
     std::atomic<bool> lowLatency_{false};
+    std::atomic<int> gpuPriority_{2};
+    LUID adapterLuid_{};
 
     mutable std::mutex statsMutex_;
     StatsSnapshot stats_;

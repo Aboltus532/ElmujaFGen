@@ -405,11 +405,16 @@ void Session::Stop() {
     if (thread_.joinable()) thread_.join();
 }
 
-void Session::SetGpuLoad(double total, double game, double ours) {
+void Session::SetGpuPriority(int level) {
+    gpuPriority_ = SetProcessGpuPriority(level);
+}
+
+void Session::SetGpuLoad(double total, double game, double ours, bool gameOnOtherGpu) {
     std::lock_guard lock(statsMutex_);
     stats_.gpuTotalPct = total;
     stats_.gpuGamePct = game;
     stats_.gpuOursPct = ours;
+    stats_.gameOnOtherGpu = gameOnOtherGpu;
 }
 
 StatsSnapshot Session::GetStats() const {
@@ -442,7 +447,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         if (!gpu.CreateForMonitor(cfg.target.monitor, false)) return "Failed to create the D3D11 device.";
         // WGC отдаёт кадры из пула потоков — устройству захвата нужна встроенная блокировка
         if (!captureGpu.CreateOnSameAdapter(gpu, true)) return "Failed to create the D3D11 capture device.";
-        if (cfg.gpuPriority) RaiseProcessGpuPriority();  // см. GpuDevice.h
+        gpuPriority_ = SetProcessGpuPriority(cfg.gpuPriority);  // см. GpuDevice.h
         const UINT w = UINT(cfg.target.Width()), h = UINT(cfg.target.Height());
         if (!ring.Init(gpu.device.Get(), captureGpu.device.Get(), w, h, DXGI_FORMAT_B8G8R8A8_UNORM))
             return "Failed to create frame textures.";
@@ -509,6 +514,7 @@ void Session::RenderThread(std::promise<std::string> initResult) {
     {
         DXGI_ADAPTER_DESC1 ad{};
         gpu.adapter->GetDesc1(&ad);
+        adapterLuid_ = ad.AdapterLuid;  // для замера загрузки видеокарты (главный поток читает после Start)
         const std::string hint = VrrHint(cfg.target.monitor, ad.VendorId);
         std::lock_guard lock(statsMutex_);
         stats_.vrrHint = hint;
@@ -692,7 +698,8 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         s.dedupOn = dedup.Enabled();
         s.genMode = mode;
         s.genFactor = mode == kGenAuto ? 0 : genFactor;
-        s.lowLatency = lowLatency_.load();  // загрузка видеокарты уже в s: её присылает главный поток (SetGpuLoad)
+        s.lowLatency = lowLatency_.load();
+        s.gpuPriority = GpuPriorityName(gpuPriority_.load());  // загрузка видеокарты уже в s: её присылает главный поток (SetGpuLoad)
         s.genNote = genNote;
         s.latCaptureMs = s.latWaitMs = s.latDisplayMs = s.addedLatencyMs = 0;
         if (win.lagSamples > 0) s.latCaptureMs = win.sumLag / win.lagSamples;
@@ -771,12 +778,12 @@ void Session::RenderThread(std::promise<std::string> initResult) {
         if (!cfg.selfTest && ++publishCount % kLogSummaryEverySec == 0)
             Log::Info("summary: game {:.1f} FPS, output {:.1f} FPS, mode {}{}, generated {:.1f}/s, latency {:.1f} ms "
                       "(wait {:.1f} + to screen {:.1f}), pacing {:.1f} ms, GPU per generated frame {:.2f} ms, "
-                      "duplicates {:.1f}/s, GPU load {:.0f}% (game {:.0f}%, ours {:.0f}%){}{} | since start: generated skipped {}, real dropped {}, auto holds {}, "
+                      "duplicates {:.1f}/s, GPU load {:.0f}% (game {:.0f}%, ours {:.0f}%, priority {}){}{} | since start: generated skipped {}, real dropped {}, auto holds {}, "
                       "auto skipped {}, scene cuts {}{}",
                       s.captureFps, s.outputFps, GenModeName(mode), s.lowLatency ? " low latency" : "", s.generatedFps,
                       s.addedLatencyMs, s.latWaitMs,
                       s.latDisplayMs, s.pacingErrMs, s.gpuGenMs, s.duplicatesPerSec, s.gpuTotalPct, s.gpuGamePct,
-                      s.gpuOursPct,
+                      s.gpuOursPct, s.gpuPriority,
                       s.vrrOn ? (vrrState == 1 ? ", VRR active" : vrrState == 0 ? ", VRR not active" : ", VRR ?") : "",
                       mode == kGenAuto ? std::format(", auto: delay {:.1f} ms, lead {:.1f} ms, queue {}", autoDelayMs,
                                                      autoLeadMs, autoDepth - 1)

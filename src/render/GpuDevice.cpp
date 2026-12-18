@@ -91,30 +91,40 @@ bool GpuDevice::CreateDevice(bool multithreadProtected) {
     return true;
 }
 
-void RaiseProcessGpuPriority() {
+const char* GpuPriorityName(int level) {
+    switch (level) {
+        case kGpuPriorityRealtime: return "realtime";
+        case kGpuPriorityHigh: return "high";
+        default: return "normal";
+    }
+}
+
+int SetProcessGpuPriority(int level) {
     // Функция из gdi32.dll (тонкая обёртка над ядром графики); в заголовках SDK её прототип
     // лежит в d3dkmthk.h, поэтому берём адрес вручную.
-    // Значения D3DKMT_SCHEDULINGPRIORITYCLASS: 4 = HIGH, 5 = REALTIME.
+    // Значения D3DKMT_SCHEDULINGPRIORITYCLASS: 2 = NORMAL, 4 = HIGH, 5 = REALTIME.
     using SetClassFn = LONG(APIENTRY*)(HANDLE, int);
-    static bool done = false;
-    if (done) return;
-    done = true;
     const HMODULE gdi = GetModuleHandleW(L"gdi32.dll") ? GetModuleHandleW(L"gdi32.dll") : LoadLibraryW(L"gdi32.dll");
     const auto fn = gdi ? reinterpret_cast<SetClassFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"))
                         : nullptr;
     if (!fn) {
         Log::Warn("GPU priority: D3DKMTSetProcessSchedulingPriorityClass is unavailable");
-        return;
+        return kGpuPriorityNormal;
     }
-    if (fn(GetCurrentProcess(), 5) == 0) {
-        Log::Info("Process GPU priority: realtime");
-        return;
+    if (level == kGpuPriorityRealtime) {
+        if (fn(GetCurrentProcess(), 5) == 0) {
+            Log::Info("Process GPU priority: realtime");
+            return kGpuPriorityRealtime;
+        }
+        level = kGpuPriorityHigh;  // система не дала REALTIME — пробуем HIGH
     }
-    const LONG status = fn(GetCurrentProcess(), 4);
-    if (status == 0)
-        Log::Info("Process GPU priority: high (realtime was denied)");
-    else
-        Log::Warn("Process GPU priority not raised: NTSTATUS 0x{:08X}", uint32_t(status));
+    const LONG status = fn(GetCurrentProcess(), level == kGpuPriorityHigh ? 4 : 2);
+    if (status != 0) {
+        Log::Warn("Process GPU priority {} not set: NTSTATUS 0x{:08X}", GpuPriorityName(level), uint32_t(status));
+        return kGpuPriorityNormal;
+    }
+    Log::Info("Process GPU priority: {}", GpuPriorityName(level));
+    return level;
 }
 
 void GpuDevice::Reset() {

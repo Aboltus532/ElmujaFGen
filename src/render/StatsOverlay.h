@@ -38,6 +38,8 @@ struct StatsSnapshot {
     std::string vrrHint;         // почему VRR не может работать (например, NVIDIA + HDMI)
     std::string modeHotkey = "Ctrl+Alt+M";
     double gpuTotalPct = -1, gpuGamePct = 0, gpuOursPct = 0;  // загрузка видеокарты (−1 — не измерена)
+    bool gameOnOtherGpu = false;
+    std::string gpuPriority = "realtime";  // наш приоритет на видеокарте  // игра рисует на другой видеокарте (например, встроенной)
     bool vrrOn = false;          // VRR запрошен и видеокарта разрешает tearing
     bool vrrRequested = false;
     int vrrState = -1;           // 1 — кадры показываются вне сетки обновлений (VRR работает), 0 — нет, −1 — неясно

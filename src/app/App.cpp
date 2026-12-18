@@ -2,6 +2,7 @@
 
 #include "common/Common.h"
 #include "common/Log.h"
+#include "render/GpuDevice.h"
 #include "tools/FlowTest.h"
 
 #include <algorithm>
@@ -31,6 +32,9 @@ enum : UINT {
     kMenuModeAuto,
     kMenuVrr,
     kMenuLowLatency,
+    kMenuPrioRealtime,
+    kMenuPrioHigh,
+    kMenuPrioNormal,
     kMenuTestScene,
     kMenuOpenLogs,
     kMenuExit,
@@ -90,7 +94,10 @@ CommandLine CommandLine::Parse() {
         else if (a == L"--diag-gpu")
             cl.diagGpu = true;
         else if (a == L"--gpu-priority" && hasValue)
-            cl.gpuPriority = std::wstring(argv[++i]) != L"off";
+        {
+            const std::wstring v = argv[++i];
+            cl.gpuPriority = v == L"off" || v == L"normal" ? 0 : v == L"high" ? 1 : 2;
+        }
         else if (a == L"--scene-only")
             cl.sceneOnly = true;
         else if (a == L"--flow-test") {
@@ -163,6 +170,7 @@ int App::Run(const CommandLine& cmd) {
     }
     if (cmd.vrr) settings_.vrr = *cmd.vrr;
     if (cmd.lowLatency) settings_.lowLatency = *cmd.lowLatency;
+    if (cmd.gpuPriority) settings_.gpuPriority = *cmd.gpuPriority;
     if (!gpuLoad_.Init()) Log::Info("GPU load counters are unavailable — the panel won't show GPU load");
 
     // Невидимое главное окно: нужно для трея, хоткеев и таймеров
@@ -327,7 +335,7 @@ bool App::StartSession(HWND hwnd) {
     cfg.logDir = logDir_;
     cfg.selfTest = selfTest_;
     cfg.diagNoExclude = cmd_.diagNoExclude;
-    cfg.gpuPriority = cmd_.gpuPriority;
+    cfg.gpuPriority = settings_.gpuPriority;
     cfg.diagGpu = cmd_.diagGpu;
     cfg.genMode = settings_.EffectiveMode();
     cfg.vrr = settings_.vrr;
@@ -396,8 +404,8 @@ void App::TrackTarget() {
         DWORD gamePid = 0;
         GetWindowThreadProcessId(target_.hwnd, &gamePid);
         GpuLoadMonitor::Sample load;
-        if (gpuLoad_.Measure(gamePid, GetCurrentProcessId(), &load))
-            session_->SetGpuLoad(load.total, load.game, load.ours);
+        if (gpuLoad_.Measure(gamePid, GetCurrentProcessId(), session_->AdapterLuid(), &load))
+            session_->SetGpuLoad(load.total, load.game, load.ours, load.gameOnOtherGpu);
     }
 
     // Оверлей показываем, только когда игра на переднем плане (иначе он закрыл бы другие окна)
@@ -471,6 +479,13 @@ void App::ShowTrayMenu() {
     CheckMenuRadioItem(menu, kMenuModeX2, kMenuModeAuto,
                        settings_.genMode == kGenX3 ? kMenuModeX3 : settings_.genMode == kGenAuto ? kMenuModeAuto : kMenuModeX2,
                        MF_BYCOMMAND);
+    AppendMenuW(menu, MF_STRING, kMenuPrioRealtime, L"GPU priority: Realtime (lowest latency of ElmujaFGen)");
+    AppendMenuW(menu, MF_STRING, kMenuPrioHigh, L"GPU priority: High");
+    AppendMenuW(menu, MF_STRING, kMenuPrioNormal, L"GPU priority: Normal (least impact on the game's FPS)");
+    CheckMenuRadioItem(menu, kMenuPrioRealtime, kMenuPrioNormal,
+                       settings_.gpuPriority == 0 ? kMenuPrioNormal : settings_.gpuPriority == 1 ? kMenuPrioHigh
+                                                                                                : kMenuPrioRealtime,
+                       MF_BYCOMMAND);
     AppendMenuW(menu, MF_STRING | check(settings_.lowLatency), kMenuLowLatency,
                 L"Low latency: show the game frame at once, extrapolate the rest (experimental)");
     AppendMenuW(menu, MF_STRING | check(settings_.vrr), kMenuVrr,
@@ -530,6 +545,16 @@ void App::HandleMenuCommand(UINT id) {
             break;
         case kMenuModeAuto:
             SetGenerationMode(kGenAuto);
+            break;
+        case kMenuPrioRealtime:
+        case kMenuPrioHigh:
+        case kMenuPrioNormal:
+            settings_.gpuPriority = id == kMenuPrioNormal ? 0 : id == kMenuPrioHigh ? 1 : 2;
+            SaveSettings();
+            if (session_)
+                session_->SetGpuPriority(settings_.gpuPriority);
+            else
+                Log::Info("GPU priority set to {} (applies when capture starts)", GpuPriorityName(settings_.gpuPriority));
             break;
         case kMenuLowLatency:
             settings_.lowLatency = !settings_.lowLatency;

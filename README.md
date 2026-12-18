@@ -47,7 +47,7 @@ Capture uses standard Windows APIs (DXGI Desktop Duplication or Windows Graphics
 | Ctrl+Alt+M | generation mode: x2 → x3 → Auto (if another program uses Ctrl+Alt+M: Ctrl+Alt+N or Ctrl+Alt+Shift+G — the panel and the tray menu show which) |
 
 Tray menu (right click): capture method (DDA / WGC), click-through overlay, per-frame CSV log,
-frame generation and its mode, VRR, test scene, logs folder, exit. Settings are stored in `settings.json`
+frame generation and its mode, Low latency, GPU priority, VRR, test scene, logs folder, exit. Settings are stored in `settings.json`
 next to the exe, logs in the `logs` folder.
 
 ### Generation modes
@@ -129,8 +129,10 @@ a bit below what it reaches on its own — and in GPU-heavy games prefer x2: it 
 - **GPU** — GPU time per generated frame (luma pyramid + HUD mask + optical flow in both directions +
   scene-cut check + interpolation), the average over all presented frames, and the stats panel.
 
-- **GPU load** — how busy the GPU is (the busiest engine, as in Task Manager), by the game and by ElmujaFGen,
-  from Windows performance counters. At ≥95% the panel suggests capping the game's FPS (see below).
+- **GPU load** — how busy the GPU the monitor is connected to is (the busiest engine, as in Task Manager),
+  the game's and ElmujaFGen's share (each on its own busiest engine — they may use different ones), and our
+  GPU priority. From Windows performance counters. At ≥95% the panel suggests capping the game's FPS (see
+  below); if the game renders on another GPU (e.g. integrated graphics), the panel says so.
 
 ### Latency: where it comes from and what helps
 
@@ -216,7 +218,7 @@ scene rounds positions to whole pixels, so at T = 1.5 the reference itself is of
 | `--flow-test [WxH]` | interpolation quality test (see above) |
 | `--diag-dump` | save one generated frame and both neighbours to `logs\dump_*.png` |
 | `--diag-gpu` | measure when the GPU actually finished our work (`gpu_done_ms` in the CSV) |
-| `--gpu-priority off` | don't raise ElmujaFGen's GPU scheduling priority (for comparison) |
+| `--gpu-priority realtime\|high\|normal` | ElmujaFGen's GPU scheduling priority (also in the tray menu; `off` = normal) |
 | `--diag-no-exclude` | don't hide the overlay from DDA capture (diagnostics: shows the "mirror") |
 
 ## Building from source
@@ -291,8 +293,11 @@ The result is a single `build\Release\ElmujaFGen.exe` (static CRT, no DLLs next 
   FreeSync enabled for windowed applications (and, with an NVIDIA GPU, DisplayPort). Auto doesn't use it.
 - **Busy GPU.** When the game keeps the GPU at 100%, our GPU work has to wait for the game's work, frames
   reach the screen later (Cyberpunk 2077 with ray tracing: ~16 ms from Present to screen instead of ~9),
-  and the game itself loses FPS (~43 → ~30–34 there). ElmujaFGen raises its own GPU scheduling priority;
-  making the work cheaper is stage 6. Cap the game's FPS to leave headroom.
+  and the game itself loses FPS (~43 → ~30–34 there). Cap the game's FPS to leave headroom; making our work
+  cheaper is stage 6. **GPU priority** (tray menu, on the fly): *Realtime* (default) — ElmujaFGen preempts the
+  game, lowest latency of our part (test scene under load: 28 ms, 60 FPS output); *High* / *Normal* — the game
+  is interrupted less, which may give it back some FPS, but our frames wait longer (35–38 ms, 53–55 FPS output).
+  Which is better depends on the game: compare the game's FPS and the latency on the panel in the same spot.
 - **The overlay disables the game's independent flip**, so Windows composes the game's image — up to one
   extra refresh of latency that ElmujaFGen cannot measure.
 - **DDA sees everything on top of the game** (notifications, other windows) — consider Focus Assist.
